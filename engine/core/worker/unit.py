@@ -15,6 +15,8 @@ the executor's (``core.contracts.execution``).
 - ``step()`` returns the last step answered: a pause waits for a follower to reach the step its
   leader stopped after.
 - Answers are written without waiting; what the reader does not take yet is tried next turn.
+- Every turn the executor's host tier of the prefix cache takes its commands and finishes its copies
+  (``poll_cache``); a pause waits for those copies too.
 """
 
 from __future__ import annotations
@@ -96,6 +98,7 @@ class WorkerLoop:
     # ------------------------------------------------------------------ the loop
 
     def step(self) -> int | None:
+        self.executor.poll_cache()
         self._announce()
         self._finish_ready()
         self._flush()
@@ -118,6 +121,7 @@ class WorkerLoop:
             self._finish(self.taken[0])
             self._release()
         self.executor.synchronize()
+        self.executor.quiesce_cache()
         deadline = self.clock() + self.quiesce_timeout_s
         while self.outbox and self.clock() < deadline:
             self._flush()

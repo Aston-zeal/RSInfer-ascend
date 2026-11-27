@@ -7,11 +7,16 @@ entry = "core.state.alloc.unit:Unit"
 [provides]
 services = ["ledger@1", "ledger.domains@1"]
 
+[requires]
+# The control streams to the workers' host caches (hierarchy.py), with hicache.capacity_bytes only.
+optional = ["proc.streams@1"]
+
 [state]
 drain_on_reload = true
 
 [reads]
-config = ["state.kv.page_size", "spec.algorithm", "spec.num_draft_tokens", "sched.domains"]
+config = ["state.kv.page_size", "spec.algorithm", "spec.num_draft_tokens", "sched.domains", "sched.workers",
+          "hicache.capacity_bytes", "hicache.storage", "hicache.namespace"]
 
 [config]
 "alloc.states" = { type = "list", default = [], binding = "startup", doc = "The model's StateDecl records, as the worker's storage units get them: request pages and request slots." }
@@ -19,3 +24,9 @@ config = ["state.kv.page_size", "spec.algorithm", "spec.num_draft_tokens", "sche
 "alloc.mamba_track_interval" = { type = "int", default = 256, binding = "startup", doc = "SGLang's --mamba-track-interval: a decoding request keeps its slot state for the prefix cache every this many tokens (rounded to the checkpoint grid)." }
 "alloc.mamba_max_states_per_path" = { type = "int", default = -1, binding = "startup", doc = "SGLang's --mamba-max-states-per-path: slot states the prefix cache keeps on one path from the root; -1, no limit." }
 "alloc.prefix_replay_tokens" = { type = "int", default = 1, binding = "startup", doc = "Leave at least this many prompt tokens to compute after a cache hit. DS1017 bounded replay needs its full retained suffix." }
+"hicache.min_restore_tokens" = { type = "int", default = 64, binding = "startup", doc = "Bring a checkpoint up from host memory or the shared store only if it is at least this many tokens longer than what the GPU cache holds." }
+"hicache.restore_timeout_s" = { type = "float", default = 5.0, binding = "startup", doc = "How long a waiting request waits for its prefix from host memory or the shared store before it computes its prompt instead (the transfer goes on)." }
+"hicache.probe_timeout_s" = { type = "float", default = 1.0, binding = "startup", doc = "How long a waiting request waits for the shared store to say which of its prefixes it has." }
+"hicache.rpc_timeout_s" = { type = "float", default = 30.0, binding = "startup", doc = "A worker that has not answered a host cache command in this long is asked again (the same command); nothing is given up on time alone." }
+"hicache.probe_max_keys" = { type = "int", default = 4096, binding = "startup", doc = "Checkpoints of one prompt the shared store is asked about at most, longest first." }
+"hicache.backup_interval_tokens" = { type = "int", default = 8192, binding = "startup", doc = "Back up a request's checkpoint to host memory when it is at least this many tokens past the request's last backup; the branching point (a shared prefix) and the request's last checkpoint are always backed up. Each checkpoint carries a slot state of its own (100 MiB and more for a large GDN model); 0 backs up every checkpoint." }

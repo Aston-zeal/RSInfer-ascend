@@ -35,3 +35,11 @@ class Executor(Protocol):
     def synchronize(self) -> None:
         """All submitted work has finished (the worker's ``quiesce()``)."""
         ...
+    def poll_cache(self) -> None:
+        """Let the host tier of the prefix cache take commands and finish copies; called every turn of
+        the loop, never waits."""
+        ...
+    def quiesce_cache(self) -> None:
+        """The prefix cache's copies between the device and the host have finished (the worker's
+        ``quiesce()``)."""
+        ...

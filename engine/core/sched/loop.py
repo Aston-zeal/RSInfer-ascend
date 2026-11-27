@@ -56,6 +56,9 @@ What is ours (stage2-contract.md §4):
   ``sched.frontend_timeout_s`` loses its requests (they are cancelled), not the scheduler.
 - **Asleep** (``holder.sleep``): the workers hold no weights or states; every request is refused
   at once, and no step is planned.
+- **Tiers of the prefix cache** (doc/specs/2026-11-27-hicache.md). Every turn the ledgers take what
+  the host caches answered (``Ledger.poll``); a waiting request whose prefix a ledger is bringing up
+  from them is not admitted meanwhile (``Ledger.defer``), the others are.
 - **Changes.** A change applies to an empty engine (doc/specs/empty-apply.md, ``drain.py``): this
   unit says what it holds, ends it all when the change forces it, and once empty takes no
   requests until the change committed or was undone (``held``).
@@ -358,6 +361,7 @@ class Scheduler:
             self._adopt()
         busy = self._collect()
         busy = self._ingest() or busy
+        busy = self._poll_ledgers() or busy
         self._check_timeout()
         self._check_ledger()
         busy = self._plan() or busy
@@ -425,6 +429,14 @@ class Scheduler:
         """What the workers' stores hold may be gone or stale: every domain's prefix cache goes."""
         for ledger in self.ledgers:
             ledger.flush()
+
+    def _poll_ledgers(self) -> bool:
+        """What the lower tiers of the prefix cache answered (doc/specs/2026-11-27-hicache.md)."""
+        return any([ledger.poll() for ledger in self.ledgers])
+
+    def cache_pending(self) -> bool:
+        """Copies or transfers between the prefix cache's tiers still in flight."""
+        return any(ledger.pending for ledger in self.ledgers)
 
     def end_all(self, message: str) -> int:
         """End every request with ``message`` as its error; how many."""
@@ -1144,6 +1156,11 @@ class Scheduler:
                 planned = request.computed + tokens.get(rid, 0)
             else:
                 domain, planned = self._route(request, views, room, queued)
+                if self.ledgers[domain].defer(rid, request.prompt_tokens):
+                    # its prefix is on its way from a lower tier of the cache: it takes no room this turn
+                    room[domain] += 1
+                    queued[domain] -= max(0, prompt - planned)
+                    continue
                 view = views[domain]
             output = len(request.output_ids) + samples.get(rid, 0)
             c = Candidate(rid, arrival, prompt, min(planned, prompt), output, request.input.max_tokens)

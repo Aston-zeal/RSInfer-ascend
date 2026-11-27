@@ -67,6 +67,12 @@ class FakeExecutor:
     def synchronize(self) -> None:
         self.synced += 1
 
+    def poll_cache(self) -> None:
+        pass
+
+    def quiesce_cache(self) -> None:
+        pass
+
 
 @dataclass
 class Pipe:

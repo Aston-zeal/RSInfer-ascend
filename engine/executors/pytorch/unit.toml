@@ -8,7 +8,7 @@ entry = "executors.pytorch.unit:Unit"
 services = ["executor@1"]
 
 [requires]
-services = ["worker.batch@1", "plan@1", "layers.sampler@1", "model@1"]
+services = ["worker.batch@1", "plan@1", "layers.sampler@1", "model@1", "state.host_cache@1"]
 
 [config]
 # Speculative decoding with the model's MTP layer (doc/specs/mtp.md), SGLang's EAGLE chain.

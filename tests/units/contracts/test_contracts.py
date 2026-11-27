@@ -96,6 +96,7 @@ REACHES: dict[str, set[str]] = {
     "model": {"state", "tensor"},
     "plan": {"columns", "records", "sampling", "state", "tensor"},
     "execution": {"columns", "records", "sampling"},  # worker loop <-> executor
+    "cache": set(),  # scheduler's ledger <-> workers' host caches; executor and worker loop -> host cache
 }
 """Every contract module, and the other contract modules its imports reach (stage2-contract.md §3)."""
 

@@ -38,7 +38,7 @@ import itertools
 import math
 import sys
 from array import array
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from core.contracts.ledger import Admitted, Reserved
@@ -366,6 +366,17 @@ class Reservation:
     speculative: bool = False
 
 
+@dataclass(eq=False)
+class Lease:
+    """What the lower tiers of the cache hold here outside any request (``hierarchy.py``): ``node``
+    locked (a checkpoint being copied to the host, or the prefix a restore continues), and pages and a
+    slot taken for a restore's checkpoint, which enter the tree with it (``graft``) or go back."""
+
+    node: Node
+    pages: list[int]
+    slot: int | None
+
+
 class RadixLedger:
     """Share read-only KV pages with a private mutable state slot per admitted request."""
 
@@ -408,10 +419,14 @@ class RadixLedger:
         self.holdings: dict[int, Holding] = {}
         self.reservations: dict[tuple[int, int], Reservation] = {}
         self.releases: dict[int, tuple[int, Sequence[int]]] = {}
+        self.leases: list[Lease] = []
         self.retired = -1
         self.ready = False
         self.stale = False
         """Flushed while requests held items: no match, nothing kept, until the last one ended."""
+        self.on_insert: Callable[[int, Node, Sequence[int]], None] | None = None
+        """Told of every checkpoint that enters the tree from a request: the request, its node and the
+        tokens up to it (the host tier backs it up)."""
 
     def _new_tree(self) -> RadixTree:
         self.matches.clear()  # a new tree counts its versions from 0 again
@@ -438,7 +453,7 @@ class RadixLedger:
             raise ValueError(f"capacities for {sorted(items)}, but the declared kinds are {sorted([KV, self.slot_kind])}")
         if self.ready and dict(items) == self.capacity:
             return  # an idle worker says it again
-        if not (self.holdings or self.reservations or self.releases):
+        if not (self.holdings or self.reservations or self.releases or self.leases):
             # Every item is free again, so none needs listing; the tree's go with them.
             self.tree = self._new_tree()
             self.free = {kind: Free(n) for kind, n in items.items()}
@@ -459,7 +474,7 @@ class RadixLedger:
         self._flush_if_idle()
 
     def _flush_if_idle(self) -> None:
-        if self.stale and not (self.holdings or self.reservations or self.releases):
+        if self.stale and not (self.holdings or self.reservations or self.releases or self.leases):
             self.tree = self._new_tree()
             self.free = {kind: Free(n) for kind, n in self.capacity.items()}
             self.stale = False
@@ -685,7 +700,7 @@ class RadixLedger:
 
     # ---------------------------------------------------------------- into the tree
 
-    def _insert(self, h: Holding, tokens: Sequence[int], length: int, state: int) -> bool:
+    def _insert(self, request: int, h: Holding, tokens: Sequence[int], length: int, state: int) -> bool:
         """``checkpoint_into_tree`` of ``tokens[:length]`` with ``state`` at its end. Returns whether
         the tree took ``state``."""
         anchor = h.anchor if h.anchor.depth <= length else self.tree.root
@@ -700,6 +715,8 @@ class RadixLedger:
         self.tree.lock(got.node)
         self.tree.unlock(h.anchor)
         h.anchor = got.node
+        if not got.state_existed and self.on_insert is not None:
+            self.on_insert(request, got.node, tokens[:length])
         return not got.state_existed
 
     def commit(self, request: int, prompt: Sequence[int]) -> None:
@@ -714,7 +731,7 @@ class RadixLedger:
         if new is None:
             return
         donated, h.track[h.last_idx] = h.track[h.last_idx], new[0]
-        if not self._insert(h, prompt, length, donated):
+        if not self._insert(request, h, prompt, length, donated):
             self.free[self.slot_kind].extend([donated])
 
     def restart(self, request: int) -> bool:
@@ -767,7 +784,7 @@ class RadixLedger:
         checkpoint = self._finished_checkpoint(h, len(tokens)) if h.restored and not self.stale else None
         if checkpoint is not None and checkpoint[0] > 0:
             length, idx = checkpoint
-            if self._insert(h, tokens, length, h.track[idx]):
+            if self._insert(request, h, tokens, length, h.track[idx]):
                 keep = idx
         self.free[KV].extend(h.own)
         self.free[self.slot_kind].extend([h.run, *(s for i, s in enumerate(h.track) if i != keep)])
@@ -785,12 +802,71 @@ class RadixLedger:
             return None
         return h.prev_seqlen, 1 - h.last_idx
 
+    # ---------------------------------------------------------------- lower tiers (hierarchy.py)
+
+    def lease(self, node: Node, pages: int = 0, slot: bool = False) -> Lease | None:
+        """Lock ``node``, and take ``pages`` pages and a slot (evicting as admissions do) for a
+        checkpoint below it; ``None`` if they are not there, and nothing is held."""
+        self.tree.lock(node)
+        got = self._take(KV, pages)
+        state = self._take(self.slot_kind, 1) if slot and got is not None else []
+        if got is None or state is None:
+            self.free[KV].extend(got or [])
+            self.tree.unlock(node)
+            return None
+        lease = Lease(node, got, state[0] if slot else None)
+        self.leases.append(lease)
+        return lease
+
+    def end_lease(self, lease: Lease) -> None:
+        """What ``lease`` took goes back, and its node is unlocked."""
+        self.free[KV].extend(lease.pages)
+        if lease.slot is not None:
+            self.free[self.slot_kind].extend([lease.slot])
+        self._drop_lease(lease)
+
+    def graft(self, lease: Lease, tokens: Sequence[int]) -> bool:
+        """A restore filled the lease's pages (``tokens`` past its node) and its slot (the state at the
+        end of ``tokens``): the checkpoint enters the tree under the node, as a request's would. What
+        the tree already had goes back. ``False``: the tree took no state (it had one there, or it was
+        flushed meanwhile)."""
+        if self.stale or lease.slot is None:
+            self.end_lease(lease)
+            return False
+        node = lease.node
+        first = node.depth // self.page
+        assert len(tokens) % self.page == 0 and len(tokens) // self.page == first + len(lease.pages)
+        got = self.tree.insert(tokens, [*self.tree.pages_to(node), *lease.pages], lease.slot, anchor=node)
+        self._flush_capped()
+        self.free[KV].extend(lease.pages[i - first] for i in got.dups)
+        if got.state_existed:
+            self.free[self.slot_kind].extend([lease.slot])
+        self._drop_lease(lease)
+        return not got.state_existed
+
+    def _drop_lease(self, lease: Lease) -> None:
+        self.leases.remove(lease)
+        self.tree.unlock(lease.node)
+        self._flush_if_idle()
+
+    def poll(self) -> bool:
+        return False
+
+    def defer(self, request: int, prompt: Sequence[int]) -> bool:
+        return False
+
+    @property
+    def pending(self) -> bool:
+        return False
+
     # ---------------------------------------------------------------- checks
 
     def check(self) -> list[str]:
         tree_pages, tree_states = self.tree.held()
-        held = {KV: [*tree_pages, *(p for h in self.holdings.values() for p in h.own)],
-                self.slot_kind: [*tree_states, *(s for h in self.holdings.values() for s in (h.run, *h.track))]}
+        held = {KV: [*tree_pages, *(p for h in self.holdings.values() for p in h.own),
+                     *(p for lease in self.leases for p in lease.pages)],
+                self.slot_kind: [*tree_states, *(s for h in self.holdings.values() for s in (h.run, *h.track)),
+                                 *(lease.slot for lease in self.leases if lease.slot is not None)]}
         errors = []
         for kind in (KV, self.slot_kind):
             ids = sorted([*self.free[kind].returned, *held[kind]])
