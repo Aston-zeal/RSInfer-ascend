@@ -130,8 +130,6 @@ class CacheClient:
                 self._take(rank, raw)
         now = self.clock()
         for call in self.calls.values():
-            if call.operation == "status":
-                continue  # asked again once answered, if a view still needs it
             for rank in self.ranks:
                 if rank not in call.answers and now - call.sent.get(rank, now) > self.timeout_s:
                     _note(f"rank {rank} has not answered {call.operation} {call.request_id} in {self.timeout_s} s: "

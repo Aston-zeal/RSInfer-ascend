@@ -197,6 +197,21 @@ def worker(rank: int) -> dict[str, Any]:
     return {**WORKER, "index": rank}
 
 
+def hicache_config(args: argparse.Namespace) -> dict[str, Any]:
+    """``--hicache-*``. The shared store sits under host memory: without ``--hicache-size`` there is
+    neither, so asking for one alone is an error rather than a cache silently off."""
+    if args.hicache_size < 0:
+        raise SystemExit(f"--hicache-size {args.hicache_size}: GiB of host memory, 0 for none")
+    if args.hicache_storage_backend and args.hicache_size <= 0:
+        raise SystemExit(f"--hicache-storage-backend {args.hicache_storage_backend} needs --hicache-size: the shared "
+                         "store is read and written through host memory")
+    if args.hicache_storage_backend == "mooncake" and not args.hicache_mooncake_master:
+        raise SystemExit("--hicache-storage-backend mooncake needs --hicache-mooncake-master host:port")
+    return {"hicache.capacity_bytes": int(args.hicache_size * 2**30),
+            "hicache.storage": args.hicache_storage_backend or "",
+            "hicache.mooncake_master": args.hicache_mooncake_master}
+
+
 def parse_set(items: list[str]) -> dict[str, Any]:
     """``KEY=VALUE`` pairs; a value that parses as JSON is taken as such, else as a string."""
     out: dict[str, Any] = {}
@@ -260,8 +275,7 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
         "sched.token_budget": args.token_budget, "sched.overlap": args.overlap,
         "alloc.radix_cache": not args.disable_radix_cache,
         # the prefix cache's host and shared tiers
-        "hicache.capacity_bytes": int(args.hicache_size * 2**30), "hicache.storage": args.hicache_storage_backend or "",
-        "hicache.mooncake_master": args.hicache_mooncake_master,
+        **hicache_config(args),
         # speculation (doc/specs/mtp.md), SGLang's flags
         "spec.algorithm": SPEC_ALGORITHMS[args.speculative_algorithm.upper()] if args.speculative_algorithm else "",
         "spec.num_steps": args.speculative_num_steps, "spec.eagle_topk": args.speculative_eagle_topk,

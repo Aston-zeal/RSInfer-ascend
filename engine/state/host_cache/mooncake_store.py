@@ -17,12 +17,14 @@ written.
 Every call runs on one of the host cache's I/O threads, never on the worker loop. A failure (the
 store full, an object evicted, the master unreachable) is a miss of that one call, logged; nothing
 here gives up for good. The client connects on first use and again, at most every ``retry_s``, after
-a failed connection. ``close`` waits for the calls in flight, then unregisters what it registered and
-closes the client; it never kills anything.
+a failed connection; one thread connects at a time, without holding the lock the worker loop takes to
+register or unregister memory and to close. ``close`` waits for the calls in flight, then unregisters
+what it registered and closes the client; it never kills anything.
 """
 
 from __future__ import annotations
 
+import importlib
 import os
 import socket
 import sys
@@ -113,54 +115,69 @@ class MooncakeL3Store:
         self._idle = threading.Condition(self._lock)
         self._calls = 0
         self._closed = False
+        self._connecting = False
+        """A thread is in ``setup`` (outside the lock: it takes seconds when the master is slow or away)."""
         self._retry_at = 0.0
-        self._registered: list[tuple[int, int]] = []
-        """Memory to give a (re)connected client, and to take back at close."""
-        self._zero_copy = False
-        """Every registration succeeded: objects move straight from and into the host slots."""
+        self._registered: dict[int, tuple[int, bool]] = {}
+        """Memory to give a (re)connected client, and to take back at close: address -> (size, registered)."""
 
     # ------------------------------------------------------------------ the client
 
     def _new_client(self) -> Any:
         if self._factory is not None:
             return self._factory()
-        from mooncake.store import MooncakeDistributedStore
+        store: Any = importlib.import_module("mooncake.store").MooncakeDistributedStore()  # an optional dependency
+        return store
 
-        return MooncakeDistributedStore()
+    @property
+    def _zero_copy(self) -> bool:
+        """Every registration succeeded: objects move straight from and into the host slots."""
+        return all(ok for _, ok in self._registered.values())
 
-    def _client(self) -> Any:
-        """The connected client, connecting first if it is time to try; ``None`` meanwhile."""
+    def _client(self) -> tuple[Any, bool] | None:
+        """The connected client and whether it moves objects without copies, connecting first if it is time
+        to try; ``None`` meanwhile. Only one thread connects, and never holding the lock: ``register``,
+        ``unregister`` and ``close`` (the worker loop's) do not wait for a master that is slow or away."""
         with self._lock:
             if self._closed:
                 return None
             if self._store is not None:
                 self._calls += 1
-                return self._store
-            if self.clock() < self._retry_at:
+                return self._store, self._zero_copy
+            if self._connecting or self.clock() < self._retry_at:
                 return None
+            self._connecting = True
             self._retry_at = self.clock() + self.settings.retry_s
-            s = self.settings
-            store: Any = None
-            try:
-                store = self._new_client()
-                code = store.setup(resolve_hostname(s.local_hostname), s.metadata, s.segment_bytes, s.buffer_bytes,
-                                   s.protocol, s.device, s.master)
-                if code:
-                    raise RuntimeError(f"setup returned {code}")
-                self._warmup(store)
-            except Exception as e:  # noqa: BLE001 - tried again after retry_s
-                _note(f"no connection to {s.master} ({type(e).__name__}: {e}); retrying in {s.retry_s} s")
-                if store is not None:
-                    try:
-                        store.close()
-                    except Exception:  # noqa: BLE001 - it never connected
-                        pass
-                return None
-            self._zero_copy = all(self._register(store, ptr, size) for ptr, size in self._registered)
-            self._store = store
-            self._calls += 1
-            _note(f"connected to {s.master} ({s.protocol}), zero-copy {self._zero_copy}")
-            return store
+        s = self.settings
+        store: Any = None
+        try:
+            store = self._new_client()
+            code = store.setup(resolve_hostname(s.local_hostname), s.metadata, s.segment_bytes, s.buffer_bytes,
+                               s.protocol, s.device, s.master)
+            if code:
+                raise RuntimeError(f"setup returned {code}")
+            self._warmup(store)
+        except Exception as e:  # noqa: BLE001 - tried again after retry_s
+            _note(f"no connection to {s.master} ({type(e).__name__}: {e}); retrying in {s.retry_s} s")
+            with self._lock:
+                self._connecting = False
+            _close_quietly(store)
+            return None
+        zero_copy = False
+        with self._lock:
+            self._connecting = False
+            late = self._closed  # closed while connecting
+            if not late:
+                for ptr, (size, _) in list(self._registered.items()):
+                    self._registered[ptr] = (size, self._register(store, ptr, size))
+                self._store = store
+                self._calls += 1
+                zero_copy = self._zero_copy
+        if late:
+            _close_quietly(store)
+            return None
+        _note(f"connected to {s.master} ({s.protocol}), zero-copy {zero_copy}")
+        return store, zero_copy
 
     def _done(self) -> None:
         with self._lock:
@@ -206,15 +223,13 @@ class MooncakeL3Store:
     def register(self, ptr: int, size: int) -> None:
         """Memory the objects are read from and written into, given once (the host slots)."""
         with self._lock:
-            self._registered.append((ptr, size))
-            if self._store is not None:
-                self._zero_copy = self._register(self._store, ptr, size) and self._zero_copy
+            self._registered[ptr] = (size, self._store is not None and self._register(self._store, ptr, size))
 
     def unregister(self, ptr: int) -> None:
         """Memory about to be freed; no call in flight may use it."""
         with self._lock:
-            self._registered = [(p, n) for p, n in self._registered if p != ptr]
-            if self._store is not None:
+            size_ok = self._registered.pop(ptr, None)
+            if self._store is not None and size_ok is not None and size_ok[1]:
                 try:
                     self._store.unregister_buffer(ptr)
                 except Exception as e:  # noqa: BLE001
@@ -227,10 +242,12 @@ class MooncakeL3Store:
             while self._calls and self.clock() < deadline:
                 self._idle.wait(max(0.0, deadline - self.clock()))
             store, self._store = self._store, None
-            registered, self._registered = self._registered, []
+            registered, self._registered = self._registered, {}
         if store is None:
-            return
-        for ptr, _ in registered:
+            return  # a connection still being made is closed by the thread making it
+        for ptr, (_, ok) in registered.items():
+            if not ok:
+                continue
             try:
                 store.unregister_buffer(ptr)
             except Exception as e:  # noqa: BLE001
@@ -244,23 +261,26 @@ class MooncakeL3Store:
 
     # ------------------------------------------------------------------ objects
 
-    def _put(self, store: Any, keys: Sequence[str], buffers: Sequence[Buffers]) -> list[bool]:
+    @staticmethod
+    def _put(store: Any, zero_copy: bool, keys: Sequence[str], buffers: Sequence[Buffers]) -> list[bool]:
         if not keys:
             return []
-        if self._zero_copy:
+        if zero_copy:
             codes = store.batch_put_from_multi_buffers(list(keys), [b[0] for b in buffers], [b[1] for b in buffers])
         else:
             codes = [store.put(key, _read(b)) for key, b in zip(keys, buffers, strict=True)]
-        out: list[bool] = []
-        for key, code in zip(keys, codes, strict=True):
-            # another engine may have published the same page in between: it is there either way
-            out.append(code == 0 or store.is_exist(key) == 1)
+        out = [code == 0 for code in codes]
+        failed = [i for i, ok in enumerate(out) if not ok]
+        if failed:  # another engine may have published the same pages in between: they are there either way
+            for i, e in zip(failed, store.batch_is_exist([keys[i] for i in failed]), strict=True):
+                out[i] = e == 1
         return out
 
-    def _get(self, store: Any, keys: Sequence[str], buffers: Sequence[Buffers]) -> list[bool]:
+    @staticmethod
+    def _get(store: Any, zero_copy: bool, keys: Sequence[str], buffers: Sequence[Buffers]) -> list[bool]:
         if not keys:
             return []
-        if self._zero_copy:
+        if zero_copy:
             got = store.batch_get_into_multi_buffers(list(keys), [b[0] for b in buffers], [b[1] for b in buffers])
             return [int(n) == sum(b[1]) for n, b in zip(got, buffers, strict=True)]
         out: list[bool] = []
@@ -276,16 +296,17 @@ class MooncakeL3Store:
     def put_checkpoint(self, prefix: Prefix, meta: CheckpointMeta, pages: Sequence[Buffers], slot: Buffers) -> bool:
         """Publish a checkpoint: what of its pages and slot state the store lacks (also under metadata
         already there, whose objects the store may have evicted since), then its metadata."""
-        store = self._client()
-        if store is None:
+        got = self._client()
+        if got is None:
             return False
+        store, zero_copy = got
         try:
             meta_key = prefix.meta(meta.key)
             keys = [*(prefix.kv(h) for h in meta.block_hashes), prefix.slot(meta.key)]
             exist = store.batch_is_exist([*keys, meta_key])
             todo = [i for i, e in enumerate(exist[:-1]) if e != 1]
             buffers = [*pages, slot]
-            if not all(self._put(store, [keys[i] for i in todo], [buffers[i] for i in todo])):
+            if not all(self._put(store, zero_copy, [keys[i] for i in todo], [buffers[i] for i in todo])):
                 _note(f"checkpoint {meta.key[:16]}: pages or slot state not stored")
                 return False
             if exist[-1] == 1:
@@ -303,9 +324,10 @@ class MooncakeL3Store:
 
     def probe(self, prefix: Prefix, keys: Sequence[str]) -> list[bool]:
         """Which of the checkpoints ``keys`` are published (their metadata is there)."""
-        store = self._client()
-        if store is None:
+        got = self._client()
+        if got is None:
             return [False] * len(keys)
+        store = got[0]
         try:
             found = store.batch_is_exist([prefix.meta(k) for k in keys]) if keys else []
             return [f == 1 for f in found]
@@ -320,9 +342,10 @@ class MooncakeL3Store:
         """Read checkpoint ``expected.key`` into host memory: its metadata, checked against ``expected``
         (namespace, layouts, strides, pages), then the pages ``(position, buffers)`` asked for and its
         slot state. ``False``: nothing usable was read."""
-        store = self._client()
-        if store is None:
+        got = self._client()
+        if got is None:
             return False
+        store, zero_copy = got
         try:
             raw = store.get(prefix.meta(expected.key))
             if not raw:
@@ -335,13 +358,22 @@ class MooncakeL3Store:
             if mine != theirs or meta.block_hashes != expected.block_hashes:
                 _note(f"checkpoint {expected.key[:16]} does not match this cache's layout or pages")
                 return False
-            got = self._get(store, [prefix.kv(meta.block_hashes[i]) for i, _ in pages], [b for _, b in pages])
-            return all(got) and all(self._get(store, [prefix.slot(expected.key)], [slot]))
+            read = self._get(store, zero_copy, [prefix.kv(meta.block_hashes[i]) for i, _ in pages], [b for _, b in pages])
+            return all(read) and all(self._get(store, zero_copy, [prefix.slot(expected.key)], [slot]))
         except Exception as e:  # noqa: BLE001 - this checkpoint is a miss
             _note(f"reading {expected.key[:16]} failed: {type(e).__name__}: {e}")
             return False
         finally:
             self._done()
+
+
+def _close_quietly(store: Any) -> None:
+    if store is None:
+        return
+    try:
+        store.close()
+    except Exception:  # noqa: BLE001 - it never connected, or is being given up
+        pass
 
 
 def _read(buffers: Buffers) -> bytes:

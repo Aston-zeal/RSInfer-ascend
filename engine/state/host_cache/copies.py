@@ -69,8 +69,9 @@ class Copies:
                 self._segments(job, index, host=host, non_blocking=False)
             return Copy()
         keep: list[torch.Tensor] = []
+        compute = torch.cuda.current_stream(self.device)  # inside the block below, current is the copy stream
         with torch.cuda.stream(self.stream):
-            self.stream.wait_stream(torch.cuda.current_stream(self.device))
+            self.stream.wait_stream(compute)
             for job in jobs:
                 pinned = torch.tensor([i + 1 for i in job.items], dtype=torch.int64).pin_memory()
                 keep.append(pinned)

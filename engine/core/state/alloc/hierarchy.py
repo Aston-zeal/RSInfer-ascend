@@ -241,8 +241,9 @@ class HierarchicalLedger:
             return True
         first = anchor.depth // radix.page
         lease = radix.lease(anchor, pages - first, slot=True)
-        if lease is None:
-            return False  # no room for it now: the request computes its prompt
+        if lease is None:  # no room for it now: asked again next time, as an admission would be
+            self.checked.pop(request, None)
+            return False
         assert lease.slot is not None
         call = self.client.call("restore" if operation == "restore" else "fetch_restore", key=key,
                                 items={KV: lease.pages, radix.slot_kind: [lease.slot]}, block_hashes=chain,

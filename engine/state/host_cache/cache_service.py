@@ -90,6 +90,10 @@ class Pending:
     stage: str = ""
     then: Callable[[Pending], None] | None = None
     extra: dict[str, Any] = field(default_factory=dict[str, Any])
+    epoch: str = ""
+    """The cache's content version when it started: a result from an earlier one is not used."""
+    index: HostIndex | None = None
+    """The index ``reservation`` is from."""
 
 
 def _note(text: str) -> None:
@@ -153,7 +157,7 @@ class HostCacheService:
         return detach
 
     def _new_pools(self, pages: Layout, slots: Layout, *, pin: bool) -> None:
-        held = self.index is not None and bool(self.index.entries)
+        held = (self.index is not None and bool(self.index.entries)) or bool(self.pending)
         self._free_pools()
         total = self.settings.capacity_bytes
         state_bytes = int(total * self.settings.slot_ratio)
@@ -209,6 +213,7 @@ class HostCacheService:
     def close(self) -> None:
         if self.attached is not None:
             self.quiesce()
+        self.attached = None  # what finishes from here on starts no copy into the slots about to be freed
         self.io.shutdown(wait=True)
         self.publisher.shutdown(wait=True)
         self._settle_io()
@@ -224,13 +229,41 @@ class HostCacheService:
         self._flush()
 
     def _check_weights(self) -> None:
+        """Other weights: what the host cache holds and what is on its way into it are of the old ones. The
+        content version changes, so the old results are not used (``_stale``), and the index starts over:
+        pages still referenced by those reservations stay out of it (page hashes name tokens, not weights)."""
         version = str(self.weights.version)
-        if version != self.weights_version:
-            if self.index is not None and self.index.entries:
-                _note(f"weights {version or 'unloaded'} (were {self.weights_version}): the host cache starts over")
+        if version == self.weights_version:
+            return
+        if self.weights_version or self.pending or (self.index is not None and self.index.entries):
+            _note(f"weights {version or 'unloaded'} (were {self.weights_version}): the host cache starts over")
+            self.epoch = uuid.uuid4().hex[:12]
+            if self.index is not None and self.page_pool is not None and self.state_pool is not None:
                 self.index.clear()
-                self.epoch = uuid.uuid4().hex[:12]
-            self.weights_version = version
+                self.index = HostIndex(self.page_pool, self.state_pool)
+        self.weights_version = version
+
+    def _start(self, command: Command, **fields: Any) -> None:
+        self.pending.append(Pending(command, epoch=self.epoch, index=self.index, **fields))
+
+    def _stale(self, p: Pending) -> bool:
+        """Started before the content version changed: give back what it held and answer it as not done."""
+        if p.epoch == self.epoch:
+            return False
+        self._give_back(p)
+        self._answer(p.command, False, error="the weights or the layout changed meanwhile")
+        return True
+
+    def _give_back(self, p: Pending) -> None:
+        if p.index is not None:  # the pools it started on: after a re-layout, not the current ones
+            p.index.pages.unpin(p.pinned[0])
+            p.index.states.unpin(p.pinned[1])
+        else:
+            self._unpin(*p.pinned)
+        p.pinned = ([], [])
+        if p.reservation is not None and p.index is not None:
+            p.index.cancel(p.reservation)
+        p.reservation = None
 
     # ------------------------------------------------------------------ commands
 
@@ -331,12 +364,15 @@ class HostCacheService:
             return
         copy = at.copies.to_host([Job(at.page_views, [page_items[i] for i in r.missing], self.page_pool, r.page_slots),
                                   Job(at.slot_views, [slot_item], self.state_pool, [r.state_slot])])
-        self.pending.append(Pending(command, copy=copy, reservation=r, stage="copy", then=self._backed_up))
+        self._start(command, copy=copy, reservation=r, stage="copy", then=self._backed_up)
 
     def _backed_up(self, p: Pending) -> None:
+        if self._stale(p):
+            return
         index, r = self.index, p.reservation
         assert index is not None and r is not None
         index.add(p.command.key, r)
+        p.reservation = None
         self.stats["backups"] += 1
         self._answer(p.command, True)
         if self.l3 is not None:
@@ -365,15 +401,13 @@ class HostCacheService:
         self._pin(page_slots, [entry.slot])
         copy = at.copies.to_device([Job(at.page_views, page_items, pages, page_slots),
                                     Job(at.slot_views, [slot_item], states, [entry.slot])])
-        self.pending.append(Pending(command, copy=copy, pinned=(page_slots, [entry.slot]), stage="copy",
-                                    then=self._restored))
+        self._start(command, copy=copy, pinned=(page_slots, [entry.slot]), stage="copy", then=self._restored)
         return True
 
     def _restored(self, p: Pending) -> None:
-        self._unpin(*p.pinned)
-        reservation = p.reservation
-        if reservation is not None and self.index is not None:
-            self.index.cancel(reservation)  # read for this restore only
+        if self._stale(p):  # the device items hold the old weights' checkpoint: not to be grafted
+            return
+        self._give_back(p)  # a reservation left is one read for this restore only
         self.stats["restores"] += 1
         self._answer(p.command, True)
 
@@ -382,10 +416,12 @@ class HostCacheService:
             self._answer(command, True, available=[False] * len(command.keys))
             return
         future = self.io.submit(self.l3.probe, self._prefix(self.attached), list(command.keys))
-        self.pending.append(Pending(command, io=future, stage="io", then=self._probed))
+        self._start(command, io=future, stage="io", then=self._probed)
 
     def _probed(self, p: Pending) -> None:
         assert p.io is not None
+        if self._stale(p):  # asked under the old weights' keys
+            return
         self._answer(p.command, True, available=p.io.result())
 
     def _on_fetch_restore(self, command: Command) -> None:
@@ -418,17 +454,17 @@ class HostCacheService:
         targets = [(i, pages.buffers(slot)) for i, slot in given.items()]
         future = self.io.submit(self.l3.get_checkpoint, self._prefix(at), self._meta(at, command.key, want), targets,
                                 states.buffers(r.state_slot))
-        self.pending.append(Pending(command, io=future, reservation=r, pinned=(slots, [r.state_slot]), stage="io",
-                                    then=self._fetched, extra={"items": (page_items, slot_item)}))
+        self._start(command, io=future, reservation=r, pinned=(slots, [r.state_slot]), stage="io",
+                    then=self._fetched, extra={"items": (page_items, slot_item)})
 
     def _fetched(self, p: Pending) -> None:
         at, r = self.attached, p.reservation
         assert p.io is not None and r is not None
+        if self._stale(p):
+            return
         ok = bool(p.io.result())
         if not ok or at is None or self.index is None or self.page_pool is None or self.state_pool is None:
-            self._unpin(*p.pinned)
-            if self.index is not None:
-                self.index.cancel(r)
+            self._give_back(p)
             self._answer(p.command, False, error="not in the shared store, or not readable" if not ok
                          else "the stores were detached")
             return
@@ -475,8 +511,7 @@ class HostCacheService:
                     self._step(p)
             except Exception as e:  # noqa: BLE001 - this command fails, the cache goes on
                 _note(f"{p.command.operation} {p.command.key[:16]} failed: {type(e).__name__}: {e}")
-                self._unpin(*p.pinned)
-                p.pinned = ([], [])
+                self._give_back(p)
                 p.stage = "done"
                 self._answer(p.command, False, error=f"{type(e).__name__}: {e}")
             if p.stage not in ("done", ""):

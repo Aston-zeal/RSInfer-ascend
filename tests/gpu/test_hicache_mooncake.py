@@ -17,6 +17,7 @@ Each engine takes 12% of the GPU's memory.
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import shutil
@@ -135,9 +136,7 @@ def settle(master: Master, seconds: float = 3.0) -> dict[str, float]:
 
 
 def store_client(master: Master) -> Any:
-    from mooncake.store import MooncakeDistributedStore
-
-    store = MooncakeDistributedStore()
+    store: Any = importlib.import_module("mooncake.store").MooncakeDistributedStore()
     assert store.setup("127.0.0.1", "P2PHANDSHAKE", 16 << 20, 16 << 20, "tcp", "", master.address) == 0
     return store
 

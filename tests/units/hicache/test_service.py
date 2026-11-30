@@ -126,6 +126,161 @@ def test_other_weights_start_the_host_cache_over() -> None:
     assert not late.ok and not svc.index.entries
 
 
+class HeldCopy:
+    """A copy that is done only once let go: as a GPU copy still on its stream."""
+
+    def __init__(self) -> None:
+        self.done = False
+
+    def ready(self) -> bool:
+        return self.done
+
+    def wait(self) -> None:
+        pass
+
+
+def hold_copies(monkeypatch: pytest.MonkeyPatch, svc: HostCacheService, direction: str) -> list[HeldCopy]:
+    """The copies ``direction`` (``to_host``, ``to_device``) still copy, but report done only when let go."""
+    assert svc.attached is not None
+    copies = svc.attached.copies
+    real = getattr(copies, direction)
+    held: list[HeldCopy] = []
+
+    def run_and_hold(jobs: Any) -> HeldCopy:
+        real(jobs)
+        held.append(HeldCopy())
+        return held[-1]
+    monkeypatch.setattr(copies, direction, run_and_hold)
+    return held
+
+
+def free_slots(svc: HostCacheService) -> tuple[int, int]:
+    assert svc.page_pool is not None and svc.state_pool is not None
+    return svc.page_pool.free, svc.state_pool.free
+
+
+def test_a_backup_in_flight_when_the_weights_change_is_not_kept_nor_published(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its bytes are the old weights': they must not enter the new weights' host cache, nor the shared
+    store under the new weights' keys (other engines would read them)."""
+    cluster = fake_mooncake.install(monkeypatch)
+    weights = Weights()
+    svc, commands, answers, _ = service(l3=MooncakeL3Store(L3Settings("fake:0", local_hostname="w", retry_s=0.0)),
+                                        weights=weights)
+    free = free_slots(svc)
+    held = hold_copies(monkeypatch, svc, "to_host")
+    old = svc.identity
+    commands.write(command("backup", 1, identity=old, key=HASHES[2].hex(), items={"kv.paged": [3, 4, 5], "gdn.slots": [2]},
+                           block_hashes=list(HASHES[:3])))
+    svc.poll()
+    assert svc.pending and svc.index is not None and not svc.index.entries  # on its way; the index is empty
+    weights.version = "2:/ckpt"  # a refit
+    svc.poll()
+    assert svc.identity != old
+    held[0].done = True
+    (reply,) = run(svc, answers)
+    assert not reply.ok and "changed" in reply.error
+    assert svc.index is not None and not svc.index.entries and not svc.index.blocks
+    assert free_slots(svc) == free and svc.stats["published"] == 0 and not cluster.puts("kv")
+    svc.close()
+
+
+def test_a_fetch_in_flight_when_the_weights_change_writes_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    fake_mooncake.install(monkeypatch)
+    a, ca, aa, sa = service(l3=MooncakeL3Store(L3Settings("fake:0", local_hostname="a", retry_s=0.0)))
+    fill(sa, [0, 1, 2], 0, 1.0)
+    assert backup(a, ca, aa, 1, [0, 1, 2], 0, HASHES[:3]).ok
+    weights = Weights()
+    l3 = MooncakeL3Store(L3Settings("fake:0", local_hostname="b", retry_s=0.0))
+    b, cb, ab, sb = service(l3=l3, weights=weights)
+    free = free_slots(b)
+    fill(sb, [7, 8, 9], 3, -5.0)
+    before = items(sb, [7, 8, 9], 3)
+    gate = threading.Event()
+    real = l3.get_checkpoint
+
+    def held_get(*args: Any) -> bool:
+        assert gate.wait(10)
+        return real(*args)
+    monkeypatch.setattr(l3, "get_checkpoint", held_get)
+    cb.write(command("fetch_restore", 2, identity=b.identity, key=HASHES[2].hex(),
+                     items={"kv.paged": [7, 8, 9], "gdn.slots": [3]}, block_hashes=list(HASHES[:3])))
+    b.poll()
+    assert b.pending
+    weights.version = "2:/ckpt"
+    b.poll()
+    gate.set()
+    (reply,) = run(b, ab)
+    assert not reply.ok and same(items(sb, [7, 8, 9], 3), before)
+    assert b.index is not None and not b.index.entries and free_slots(b) == free
+    a.close()
+    b.close()
+
+
+def test_a_restore_whose_copy_ends_after_the_weights_changed_is_answered_as_not_done(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The device items do hold the checkpoint, but the old weights': the scheduler must not graft it."""
+    weights = Weights()
+    svc, commands, answers, s = service(weights=weights)
+    fill(s, [3, 4, 5], 2, 1.0)
+    assert backup(svc, commands, answers, 1, [3, 4, 5], 2, HASHES[:3]).ok
+    held = hold_copies(monkeypatch, svc, "to_device")
+    commands.write(command("restore", 2, identity=svc.identity, key=HASHES[2].hex(),
+                           items={"kv.paged": [10, 11, 12], "gdn.slots": [5]}, block_hashes=list(HASHES[:3])))
+    svc.poll()
+    weights.version = "2:/ckpt"
+    svc.poll()
+    held[0].done = True
+    (reply,) = run(svc, answers)
+    assert not reply.ok and "changed" in reply.error
+    assert svc.page_pool is not None and not any(svc.page_pool._pins)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_completion_that_fails_gives_its_slots_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    svc, commands, answers, _ = service()
+    free = free_slots(svc)
+    assert svc.index is not None
+
+    def broken(key: str, r: Any) -> None:
+        raise RuntimeError("index broke")
+    monkeypatch.setattr(svc.index, "add", broken)
+    reply = backup(svc, commands, answers, 1, [3, 4, 5], 2, HASHES[:3])
+    assert not reply.ok and "index broke" in reply.error and free_slots(svc) == free
+
+
+def test_close_starts_no_copy_for_a_fetch_that_just_finished(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    fake_mooncake.install(monkeypatch)
+    a, ca, aa, sa = service(l3=MooncakeL3Store(L3Settings("fake:0", local_hostname="a", retry_s=0.0)))
+    fill(sa, [0, 1, 2], 0, 1.0)
+    assert backup(a, ca, aa, 1, [0, 1, 2], 0, HASHES[:3]).ok
+    l3 = MooncakeL3Store(L3Settings("fake:0", local_hostname="b", retry_s=0.0))
+    b, cb, ab, _ = service(l3=l3)
+    fetched = threading.Event()
+    real = l3.get_checkpoint
+
+    def get(*args: Any) -> bool:
+        try:
+            return real(*args)
+        finally:
+            fetched.set()
+    monkeypatch.setattr(l3, "get_checkpoint", get)
+    assert b.attached is not None
+    copied: list[Any] = []
+    monkeypatch.setattr(b.attached.copies, "to_device", lambda jobs: copied.append(jobs))
+    cb.write(command("fetch_restore", 2, identity=b.identity, key=HASHES[2].hex(),
+                     items={"kv.paged": [7, 8, 9], "gdn.slots": [3]}, block_hashes=list(HASHES[:3])))
+    b.poll()
+    assert fetched.wait(10)  # read, not yet looked at by the worker loop
+    b.close()
+    assert not copied
+    (reply,) = replies(ab)
+    assert not reply.ok
+    a.close()
+
+
 def test_stores_of_another_layout_start_the_host_cache_over_and_a_late_detach_leaves_the_new_ones() -> None:
     svc, commands, answers, s = service()
     detach_old = svc.attach_stores(s, DECLS, lambda: None)  # the executor attached again (a reload)
@@ -238,6 +393,76 @@ def test_pages_the_store_lost_make_a_miss_until_the_checkpoint_is_published_agai
     assert same(items(sc, [7, 8, 9], 3), items(sa, [0, 1, 2], 0))
     for svc in (a, b, c):
         svc.close()
+
+
+def test_the_worker_loop_does_not_wait_for_a_connection_being_made(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``setup`` takes seconds when the master is slow or away: registering, unregistering (the executor
+    attaching stores) and closing go on meanwhile, and a close during the connection ends it cleanly."""
+    import threading
+
+    cluster = fake_mooncake.install(monkeypatch)
+    cluster.setup_gate = threading.Event()
+    l3 = MooncakeL3Store(L3Settings("fake:0", local_hostname="w", retry_s=0.0))
+    connecting = threading.Thread(target=l3.connect)
+    connecting.start()
+    assert cluster.in_setup.wait(10)
+    t = time.monotonic()
+    l3.register(0x1000, 4096)
+    l3.register(0x2000, 4096)
+    l3.unregister(0x2000)
+    assert time.monotonic() - t < 0.5
+    cluster.setup_gate.set()
+    connecting.join(10)
+    assert cluster.registered and all(r == {0x1000} for r in cluster.registered.values())  # given once connected
+    l3.close()
+    assert cluster.open == 0
+
+    cluster.setup_gate = threading.Event()
+    cluster.in_setup.clear()
+    late = MooncakeL3Store(L3Settings("fake:0", local_hostname="w2", retry_s=0.0))
+    connecting = threading.Thread(target=late.connect)
+    connecting.start()
+    assert cluster.in_setup.wait(10)
+    t = time.monotonic()
+    late.close()
+    assert time.monotonic() - t < 0.5
+    cluster.setup_gate.set()
+    connecting.join(10)
+    assert cluster.open == 0  # the connection made after the close was closed by the thread making it
+
+
+def test_zero_copy_comes_back_when_the_pools_are_registered_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    cluster = fake_mooncake.install(monkeypatch)
+    l3 = MooncakeL3Store(L3Settings("fake:0", local_hostname="w", retry_s=0.0))
+    assert l3.connect()
+    cluster.fail_registers = 1
+    l3.register(0x1000, 4096)
+    assert not l3._zero_copy  # pyright: ignore[reportPrivateUsage]
+    l3.unregister(0x1000)  # the pools are rebuilt (another layout)
+    l3.register(0x3000, 4096)
+    assert l3._zero_copy  # pyright: ignore[reportPrivateUsage]
+    l3.close()
+
+
+def test_a_batch_put_that_partly_failed_asks_the_store_once_what_is_there() -> None:
+    class Store:
+        def __init__(self) -> None:
+            self.asked: list[list[str]] = []
+
+        def batch_put_from_multi_buffers(self, keys: list[str], ptrs: Any, sizes: Any) -> list[int]:
+            return [0, -704, -800]  # stored; already there (another engine); store full
+
+        def batch_is_exist(self, keys: list[str]) -> list[int]:
+            self.asked.append(keys)
+            return [1 if k == "b" else 0 for k in keys]
+
+        def is_exist(self, key: str) -> int:
+            raise AssertionError("one call per key")
+
+    store = Store()
+    buffers = [([0], [1])] * 3
+    got = MooncakeL3Store._put(store, True, ["a", "b", "c"], buffers)  # pyright: ignore[reportPrivateUsage]
+    assert got == [True, True, False] and store.asked == [["b", "c"]]
 
 
 def test_failed_calls_are_misses_and_never_poison_the_client(monkeypatch: pytest.MonkeyPatch) -> None:

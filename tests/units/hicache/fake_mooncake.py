@@ -4,7 +4,8 @@ host cache makes, on one object table every client of this process shares (as cl
 with registered buffers. ``install`` puts it where the host cache imports it from.
 
 It records the calls (``FakeCluster.log``), and can be told to fail: ``fail_setups`` connections,
-the next ``fail_puts`` puts, or every call on keys containing ``broken``.
+the next ``fail_puts`` puts, the next ``fail_registers`` buffer registrations, or every call on keys
+containing ``broken``; and to hold ``setup`` until ``setup_gate`` is set (a master slow or away).
 """
 
 from __future__ import annotations
@@ -28,7 +29,11 @@ class FakeCluster:
     open: int = 0
     fail_setups: int = 0
     fail_puts: int = 0
+    fail_registers: int = 0
     broken: str = "\x00"
+    setup_gate: threading.Event | None = None
+    """``setup`` waits for it: a master that is slow or away."""
+    in_setup: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def puts(self, kind: str) -> list[str]:
@@ -58,6 +63,10 @@ class FakeStore:
     def setup(self, local_hostname: str, metadata: str, segment: int, buffer: int, protocol: str, device: str,
               master: str) -> int:
         self._note("setup", local_hostname)
+        cluster().in_setup.set()
+        gate = cluster().setup_gate
+        if gate is not None:
+            assert gate.wait(30)
         with cluster().lock:
             if cluster().fail_setups:
                 cluster().fail_setups -= 1
@@ -69,6 +78,9 @@ class FakeStore:
 
     def register_buffer(self, ptr: int, size: int) -> int:
         with cluster().lock:
+            if cluster().fail_registers:
+                cluster().fail_registers -= 1
+                return -1
             cluster().registered[self.id].add(ptr)
         return 0
 

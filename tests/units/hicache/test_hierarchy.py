@@ -175,6 +175,49 @@ def test_the_branching_point_is_backed_up_at_once() -> None:
     assert led.check() == []
 
 
+def test_a_status_lost_on_the_way_is_sent_again() -> None:
+    """Until every rank answered a status, the views are not in step and nothing is backed up: a lost one
+    must not leave them so for good."""
+    workers = Workers()
+    clock = Clock()
+    client = CacheClient([0], workers.commands, workers.replies, timeout_s=5.0, clock=clock)
+    client.resync()
+    raw = workers.commands[0].read()
+    assert raw is not None
+    lost = msgspec.msgpack.decode(raw, type=Command)
+    assert lost.operation == "status"
+    client.poll()
+    assert not workers.pending() and not client.synced
+    clock.now = 6.0
+    client.poll()
+    (again,) = workers.pending()
+    assert again.operation == "status" and again.request_id == lost.request_id
+    workers.answer()
+    client.poll()
+    assert client.synced
+
+
+def test_a_restore_with_no_room_for_now_is_tried_again_once_there_is() -> None:
+    """Nothing entered the tree and no view changed in between: what freed the items is another request
+    ending. It is tried again all the same, as an admission would be."""
+    workers = Workers()
+    led = make(workers)
+    compute(led, 1, PROMPT, 1)
+    end(led, 1, PROMPT, 2)
+    workers.answer()
+    led.poll()
+    led.flush()
+    workers.answer()
+    led.poll()
+    blocker = list(range(5000, 5000 + 60 * PAGE))
+    assert led.admit(9, blocker, len(blocker), 3) is not None  # 60 of the 64 pages
+    assert not led.defer(2, PROMPT) and not workers.pending()  # 12 pages do not fit now
+    led.release(9, 3, ())
+    led.retire(3)
+    assert led.defer(2, PROMPT)
+    assert [c.operation for c in workers.pending()] == ["restore"]
+
+
 def test_a_waiting_request_waits_for_its_prefix_from_host_memory_and_then_starts_from_it() -> None:
     workers = Workers()
     led = make(workers)
