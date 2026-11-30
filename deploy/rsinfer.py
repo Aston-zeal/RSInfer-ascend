@@ -197,6 +197,21 @@ def worker(rank: int) -> dict[str, Any]:
     return {**WORKER, "index": rank}
 
 
+def hicache_config(args: argparse.Namespace) -> dict[str, Any]:
+    """``--hicache-*``. The shared store sits under host memory: without ``--hicache-size`` there is
+    neither, so asking for one alone is an error rather than a cache silently off."""
+    if args.hicache_size < 0:
+        raise SystemExit(f"--hicache-size {args.hicache_size}: GiB of host memory, 0 for none")
+    if args.hicache_storage_backend and args.hicache_size <= 0:
+        raise SystemExit(f"--hicache-storage-backend {args.hicache_storage_backend} needs --hicache-size: the shared "
+                         "store is read and written through host memory")
+    if args.hicache_storage_backend == "mooncake" and not args.hicache_mooncake_master:
+        raise SystemExit("--hicache-storage-backend mooncake needs --hicache-mooncake-master host:port")
+    return {"hicache.capacity_bytes": int(args.hicache_size * 2**30),
+            "hicache.storage": args.hicache_storage_backend or "",
+            "hicache.mooncake_master": args.hicache_mooncake_master}
+
+
 def parse_set(items: list[str]) -> dict[str, Any]:
     """``KEY=VALUE`` pairs; a value that parses as JSON is taken as such, else as a string."""
     out: dict[str, Any] = {}
@@ -259,6 +274,8 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
         "sched.frontend_host": HOST, "sched.max_batch": args.max_rows,
         "sched.token_budget": args.token_budget, "sched.overlap": args.overlap,
         "alloc.radix_cache": not args.disable_radix_cache,
+        # the prefix cache's host and shared tiers
+        **hicache_config(args),
         # speculation (doc/specs/mtp.md), SGLang's flags
         "spec.algorithm": SPEC_ALGORITHMS[args.speculative_algorithm.upper()] if args.speculative_algorithm else "",
         "spec.num_steps": args.speculative_num_steps, "spec.eagle_topk": args.speculative_eagle_topk,
@@ -636,6 +653,12 @@ def _serve_options(s: argparse.ArgumentParser) -> None:
     sched.add_argument("--overlap", action="store_true", help="one step of overlap (sched.overlap)")
     sched.add_argument("--disable-radix-cache", action="store_true",
                        help="no prefix cache (alloc.radix_cache = false), as SGLang's flag")
+    tiers = s.add_argument_group("hierarchical prefix cache (doc/specs/2026-11-27-hicache.md; SGLang's HiCache flags)")
+    tiers.add_argument("--hicache-size", type=float, default=0.0,
+                       help="GiB of host memory per worker under the GPU prefix cache (hicache.capacity_bytes); 0 off")
+    tiers.add_argument("--hicache-storage-backend", choices=["mooncake"],
+                       help="the shared tier below host memory (hicache.storage)")
+    tiers.add_argument("--hicache-mooncake-master", default="", help="host:port of mooncake_master")
     spec = s.add_argument_group("speculative decoding (doc/specs/mtp.md; SGLang's flags)")
     spec.add_argument("--speculative-algorithm", choices=sorted(SPEC_ALGORITHMS) + sorted(a.lower() for a in SPEC_ALGORITHMS),
                       help="the model's MTP layer drafts (spec.algorithm); off without it")

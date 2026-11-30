@@ -22,6 +22,9 @@ another has (``sched.domains``): the delta is applied and nothing is sampled. A 
 compute each step together (``model.idle``: expert parallelism, doc/specs/v1-ds1017.md stage 3) takes
 part in it without rows, also when the plan is refused (``Resync``): the other ranks wait for this
 one in every layer.
+
+The model's stores are attached to the host tier of the prefix cache (``state.host_cache@1``) while
+this unit is loaded; the worker loop lets it work through ``poll_cache`` and ``quiesce_cache``.
 """
 
 from __future__ import annotations
@@ -29,10 +32,11 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import torch
 
+from core.contracts.cache import HostCache
 from core.contracts.columns import Column
 from core.contracts.plan import Plan, PlanKey, PlanService
 from core.contracts.records import BatchPlan, Capacity, Resync, RowDelta, Sampled, StateOps, StepStats
@@ -158,8 +162,10 @@ class PyTorchExecutor:
 
     def __init__(self, platform: Any, batch: Any, plans: PlanService, sampler: Any, stores: dict[str, Any],
                  spec: Speculative | None = None, idle: Callable[[], None] | None = None,
-                 stepped: Callable[[], None] | None = None) -> None:
+                 stepped: Callable[[], None] | None = None, cache: HostCache | None = None) -> None:
         self.platform, self.batch, self.plans, self.sampler, self.stores = platform, batch, plans, sampler, stores
+        self.cache = cache
+        """The host tier of the prefix cache (``state.host_cache@1``), attached to ``stores``."""
         self.spec = spec
         """Speculation (doc/specs/mtp.md); ``None`` off."""
         self.idle = idle
@@ -194,6 +200,14 @@ class PyTorchExecutor:
 
     def synchronize(self) -> None:
         self.platform.synchronize(0)
+
+    def poll_cache(self) -> None:
+        if self.cache is not None:
+            self.cache.poll()
+
+    def quiesce_cache(self) -> None:
+        if self.cache is not None:
+            self.cache.quiesce()
 
     def submit(self, epoch: int, delta: RowDelta, plan: BatchPlan, state: StateOps) -> Step | Resync:
         start = time.perf_counter()
@@ -426,5 +440,8 @@ class Unit:
             if eager_idle is not None and (replay_idle is None or not replay_idle()):
                 eager_idle()
 
-        ctx.provide("executor@1", PyTorchExecutor(ctx.platform, batch, plans, sampler, stores, spec,
-                                                  idle if eager_idle is not None else None, getattr(model, "stepped", None)))
+        cache = cast(HostCache, ctx.use("state.host_cache@1"))
+        executor = PyTorchExecutor(ctx.platform, batch, plans, sampler, stores, spec,
+                                   idle if eager_idle is not None else None, getattr(model, "stepped", None), cache)
+        ctx.effect(lambda: cache.attach_stores(stores, model.assembly.states, executor.synchronize), label="host cache")
+        ctx.provide("executor@1", executor)

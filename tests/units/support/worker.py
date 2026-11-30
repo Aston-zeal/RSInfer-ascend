@@ -26,7 +26,7 @@ from unit.runtime import ProcessPlan, UnitRuntime, UnitSpec
 ENGINE = Path(__file__).resolve().parents[3] / "engine"
 WORKER_UNITS = ("core.kernels", "kernels.reference", "kernels.torch_graph", "kernels.triton", "kernels.flashinfer",
                 "kernels.cuda", "core.state.weights", "core.state.holder", "state.kv_paged",
-                "state.gdn_slots",
+                "state.gdn_slots", "state.host_cache",
                 "worker.batch", "layers.linear", "layers.embedding", "layers.norm", "layers.rope",
                 "layers.activation", "layers.sampler", "layers.attn", "layers.gdn", "models.qwen38", "core.plan",
                 "executors.pytorch")

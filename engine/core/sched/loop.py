@@ -56,6 +56,9 @@ What is ours (stage2-contract.md §4):
   ``sched.frontend_timeout_s`` loses its requests (they are cancelled), not the scheduler.
 - **Asleep** (``holder.sleep``): the workers hold no weights or states; every request is refused
   at once, and no step is planned.
+- **Tiers of the prefix cache** (doc/specs/2026-11-27-hicache.md). Every turn the ledgers take what
+  the host caches answered (``Ledger.poll``); a waiting request whose prefix a ledger is bringing up
+  from them is not admitted meanwhile (``Ledger.defer``), the others are.
 - **Changes.** A change applies to an empty engine (doc/specs/empty-apply.md, ``drain.py``): this
   unit says what it holds, ends it all when the change forces it, and once empty takes no
   requests until the change committed or was undone (``held``).
@@ -346,6 +349,9 @@ class Scheduler:
         whether it can retire."""
         self.turned_away: dict[int, int] = {}
         """Waiting request -> the domain whose ledger last had no room for it: it tries another next."""
+        self.deferring: dict[int, int] = {}
+        """Waiting request -> the domain whose ledger holds it (``Ledger.defer``): its prefix is coming up
+        there, so it stays routed there until that ledger lets it go."""
         self._idle_gc_armed = False
 
     # ------------------------------------------------------------------ the loop
@@ -358,6 +364,7 @@ class Scheduler:
             self._adopt()
         busy = self._collect()
         busy = self._ingest() or busy
+        busy = self._poll_ledgers() or busy
         self._check_timeout()
         self._check_ledger()
         busy = self._plan() or busy
@@ -425,6 +432,14 @@ class Scheduler:
         """What the workers' stores hold may be gone or stale: every domain's prefix cache goes."""
         for ledger in self.ledgers:
             ledger.flush()
+
+    def _poll_ledgers(self) -> bool:
+        """What the lower tiers of the prefix cache answered (doc/specs/2026-11-27-hicache.md)."""
+        return any([ledger.poll() for ledger in self.ledgers])
+
+    def cache_pending(self) -> bool:
+        """Copies or transfers between the prefix cache's tiers still in flight."""
+        return any(ledger.pending for ledger in self.ledgers)
 
     def end_all(self, message: str) -> int:
         """End every request with ``message`` as its error; how many."""
@@ -1052,6 +1067,7 @@ class Scheduler:
             self.removed.append(request.row)
         self.home.pop(rid, None)
         self.turned_away.pop(rid, None)
+        self.deferring.pop(rid, None)
         self.table.reap(rid)
 
     # ------------------------------------------------------------------ planning
@@ -1144,6 +1160,16 @@ class Scheduler:
                 planned = request.computed + tokens.get(rid, 0)
             else:
                 domain, planned = self._route(request, views, room, queued)
+                # Asked only when this turn has a row for it there: a request further back would lease
+                # items, and run down its wait, before it could start (Ledger.defer).
+                if room[domain] >= 0:
+                    if self.ledgers[domain].defer(rid, request.prompt_tokens):
+                        # its prefix is on its way from a lower tier of the cache: it takes no room this turn
+                        self.deferring[rid] = domain
+                        room[domain] += 1
+                        queued[domain] -= max(0, prompt - planned)
+                        continue
+                    self.deferring.pop(rid, None)
                 view = views[domain]
             output = len(request.output_ids) + samples.get(rid, 0)
             c = Candidate(rid, arrival, prompt, min(planned, prompt), output, request.input.max_tokens)
@@ -1169,8 +1195,15 @@ class Scheduler:
         domain's prefix cache holds. Of the domains with a free row whose ledger can hold it at all:
         not the one that just had no room for it, if there is another; then the one whose cache
         holds most of its prompt; of equals, the one with most room left after the requests routed
-        before it. Without such a domain it waits where fewest wait, and starts at 0."""
+        before it. Without such a domain it waits where fewest wait, and starts at 0. A request whose
+        prefix a domain's ledger is bringing up (``deferring``) stays there."""
         rid, prompt = request.input.request, request.prompt_tokens
+        pinned = self.deferring.get(rid)
+        if pinned is not None:  # its prefix is coming up there
+            match = self.ledgers[pinned].match(rid, prompt)
+            room[pinned] -= 1
+            queued[pinned] += max(0, len(prompt) - match)
+            return pinned, match
         extent = self._extent(len(prompt), request.input.max_tokens)
         balance = self.balance_prefill()
         open_ = [d for d, view in enumerate(views) if view.free_rows > 0 and
@@ -1400,6 +1433,10 @@ class Scheduler:
                     self.turned_away[rid] = step.base // self.settings.max_batch
                     continue
                 self.turned_away.pop(rid, None)
+                self.deferring.pop(rid, None)
+                for other in self.ledgers:
+                    if other is not ledger:  # what another domain's ledger noted of it while it waited
+                        other.release(rid, step.epoch, ())
                 request.row = free.pop(0)
                 request.computed = planned = got.prefix  # the cached prefix is computed
                 step.admitted.append(request)

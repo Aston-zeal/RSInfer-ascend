@@ -17,6 +17,9 @@ undone; they wait in the stream and run on what the change made.
 
 After a worker failure the scheduler has already ended every request (``loop.py``): the engine
 is empty, so any mode applies, and the change that commits brings the loop back.
+
+Copies between the prefix cache's tiers still in flight (``Ledger.pending``) are waited for too: a
+change may reload what they copy from or into.
 """
 
 from __future__ import annotations
@@ -59,7 +62,7 @@ class Drain:
     def drained(self) -> bool:
         if self.loop.drain_mode is None:
             return True
-        if any(self.loop.occupancy()):
+        if any(self.loop.occupancy()) or self.loop.cache_pending():
             return False
         self.loop.held = self.gate
         return True
