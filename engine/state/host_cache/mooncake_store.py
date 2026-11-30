@@ -115,6 +115,8 @@ class MooncakeL3Store:
         self._idle = threading.Condition(self._lock)
         self._calls = 0
         self._closed = False
+        self._closing = threading.Event()
+        """Set at once by ``close``, without the lock: a connection warming up stops retrying."""
         self._connecting = False
         """A thread is in ``setup`` (outside the lock: it takes seconds when the master is slow or away)."""
         self._retry_at = 0.0
@@ -158,7 +160,8 @@ class MooncakeL3Store:
                 raise RuntimeError(f"setup returned {code}")
             self._warmup(store)
         except Exception as e:  # noqa: BLE001 - tried again after retry_s
-            _note(f"no connection to {s.master} ({type(e).__name__}: {e}); retrying in {s.retry_s} s")
+            if not self._closing.is_set():
+                _note(f"no connection to {s.master} ({type(e).__name__}: {e}); retrying in {s.retry_s} s")
             with self._lock:
                 self._connecting = False
             _close_quietly(store)
@@ -198,9 +201,12 @@ class MooncakeL3Store:
         key = f"rsinfer:warmup:{uuid.uuid4().hex}"
         value = bytes(4096)
         for _ in range(WARMUP_TRIES):
+            if self._closing.is_set():
+                raise RuntimeError("closed while warming up")
             if store.put(key, value) == 0:
                 break
-            time.sleep(WARMUP_WAIT_S)
+            if self._closing.wait(WARMUP_WAIT_S):
+                raise RuntimeError("closed while warming up")
         else:
             raise RuntimeError(f"a first object was not stored after {WARMUP_TRIES} tries")
         try:
@@ -236,6 +242,7 @@ class MooncakeL3Store:
                     _note(f"unregister_buffer failed: {type(e).__name__}: {e}")
 
     def close(self, timeout_s: float = 30.0) -> None:
+        self._closing.set()
         with self._lock:
             self._closed = True
             deadline = self.clock() + timeout_s

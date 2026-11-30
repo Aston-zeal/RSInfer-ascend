@@ -431,6 +431,23 @@ def test_the_worker_loop_does_not_wait_for_a_connection_being_made(monkeypatch: 
     assert cluster.open == 0  # the connection made after the close was closed by the thread making it
 
 
+def test_closing_while_the_first_connection_warms_up_does_not_wait_for_its_retries(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The master answers ``setup`` but stores nothing yet, so the warmup retries (10 times, 1 s apart):
+    closing the host cache then gives up at once rather than waiting for them."""
+    cluster = fake_mooncake.install(monkeypatch)
+    cluster.fail_puts = 1000
+    svc, _, _, _ = service(l3=MooncakeL3Store(L3Settings("fake:0", local_hostname="w", retry_s=0.0)))
+    deadline = time.monotonic() + 10
+    while cluster.fail_puts == 1000:  # the warmup's first put failed: it waits to try again
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    t = time.monotonic()
+    svc.close()
+    assert time.monotonic() - t < 1.0
+    assert cluster.open == 0
+
+
 def test_zero_copy_comes_back_when_the_pools_are_registered_again(monkeypatch: pytest.MonkeyPatch) -> None:
     cluster = fake_mooncake.install(monkeypatch)
     l3 = MooncakeL3Store(L3Settings("fake:0", local_hostname="w", retry_s=0.0))

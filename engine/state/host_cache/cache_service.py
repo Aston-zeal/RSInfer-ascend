@@ -214,11 +214,13 @@ class HostCacheService:
         if self.attached is not None:
             self.quiesce()
         self.attached = None  # what finishes from here on starts no copy into the slots about to be freed
+        if self.l3 is not None:
+            # Before waiting for the I/O threads: it waits for the store calls in flight, and from then on a
+            # connection still warming up gives up and calls not started yet are misses.
+            self.l3.close()
         self.io.shutdown(wait=True)
         self.publisher.shutdown(wait=True)
         self._settle_io()
-        if self.l3 is not None:
-            self.l3.close()
         self._free_pools()
 
     def _settle_io(self) -> None:
