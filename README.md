@@ -8,7 +8,7 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
-![Technical Report](https://img.shields.io/badge/Technical%20Report-Coming%20Soon-lightgrey.svg)
+[![Technical Report](https://img.shields.io/badge/Technical%20Report-PDF-b91c1c.svg)](doc/RSInfer_Technical_Report.pdf)
 [![Quick Start](https://img.shields.io/badge/Quick%20Start-Guide-0f766e.svg)](doc/quickstart.md)
 [![TLA+ Verified](https://img.shields.io/badge/Protocol-TLA%2B%20Verified-1d4ed8.svg)](tests/framework/formal/README.md)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776ab.svg)](pyproject.toml)
@@ -19,6 +19,10 @@
 ---
 
 **RSInfer** is a production-grade LLM serving engine built from first principles for **Recursive Self-Improvement (RSI)**. AI agents and systems engineers can continuously profile, rewrite, and optimize kernels, schedulers, and serving stacks directly on live GPU engines without paying cold-start taxes or risking silent corruption.
+
+### News
+
+- **[2026-12]** Our technical report, *RSInfer: Rethinking Inference Infrastructure When AI Agents Become the Systems Engineers*, is now available! Read the full PDF here: **[Technical Report (PDF)](doc/RSInfer_Technical_Report.pdf)**.
 
 ![RSInfer at a Glance](doc/figures/fig1_headline.png)
 
@@ -279,7 +283,7 @@ As major trunk capabilities (such as PD disaggregation and multi-node support) l
 
 ### Documentation Map
 
-- **Technical Report** (*Coming Soon*): Architecture, formal verification, model evolution, SM100 evaluation, and dogfooding bug taxonomy.
+- **[Technical Report (PDF)](doc/RSInfer_Technical_Report.pdf)**: Architecture, formal verification, cross-model evolution (`Qwen3.8`, `DS4.1`, `MiMo2.6`, `GLM-5.3-Flash`), SM100/SM103 evaluation, and dogfooding bug taxonomy.
 - [doc/quickstart.md](doc/quickstart.md): Step-by-step serve, OpenAI API, live hot-reload demo, log inspection, and benchmark guide.
 - [doc/modules.html](doc/modules.html): Interactive unit architecture map, edge rules, and change scenarios (design source of truth).
 - [doc/specs/](doc/specs/): Specifications for the 7 framework-core components, change protocol, CUDA graphs, prefix caching, MTP, and DS1017.
@@ -294,7 +298,7 @@ If you find RSInfer useful in your research or systems work, please cite our tec
 
 ```bibtex
 @techreport{wu2026rsinfer,
-  title   = {RSInfer: An RSI-Native LLM Serving Engine for Live, Compositional, and Safe Self-Improvement},
+  title   = {RSInfer: Rethinking Inference Infrastructure When AI Agents Become the Systems Engineers},
   author  = {Tianyuan Wu and Wei Gao and Ruibo Fan and Chaokun Chang and Hanfeng Lu and Yuechen Tao and Yinghao Yu and Wei Wang},
   institution = {HKUST and Alibaba Group},
   year    = {2026},
