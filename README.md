@@ -22,7 +22,7 @@
 
 ### News
 
-- **[2026-12]** Our technical report, *RSInfer: Rethinking Inference Infrastructure When AI Agents Become the Systems Engineers*, is now available! Read the full PDF here: **[Technical Report (PDF)](doc/RSInfer_Technical_Report.pdf)**.
+- **[2026-12]** Our technical report, *RSInfer: Rethinking Inference Infrastructure When AI Agents Become the Systems Engineers*, is now available! Read the full PDF here: **[Technical Report (arXiv 2612.05815)](https://arxiv.org/pdf/2612.05815v1)**.
 
 ![RSInfer at a Glance](doc/figures/fig1_headline.png)
 
@@ -297,12 +297,14 @@ As major trunk capabilities (such as PD disaggregation and multi-node support) l
 If you find RSInfer useful in your research or systems work, please cite our technical report:
 
 ```bibtex
-@techreport{wu2026rsinfer,
-  title   = {RSInfer: Rethinking Inference Infrastructure When AI Agents Become the Systems Engineers},
-  author  = {Tianyuan Wu and Wei Gao and Ruibo Fan and Chaokun Chang and Hanfeng Lu and Yuechen Tao and Yinghao Yu and Wei Wang},
-  institution = {HKUST and Alibaba Group},
-  year    = {2026},
-  url     = {https://github.com/open-agent-infra/RSInfer}
+@misc{wu2026rsinfer,
+      title={RSInfer: Re-architecting LLM Serving Engines for Fast, Safe, and Accountable Self-Improvement}, 
+      author={Tianyuan Wu and Wei Gao and Ruibo Fan and Chaokun Chang and Hanfeng Lu and Yuechen Tao and Yinghao Yu and Wei Wang},
+      year={2026},
+      eprint={2612.05815},
+      archivePrefix={arXiv},
+      primaryClass={cs.DC},
+      url={https://arxiv.org/abs/2612.05815}, 
 }
 ```
 

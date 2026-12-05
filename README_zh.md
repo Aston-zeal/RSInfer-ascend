@@ -22,7 +22,7 @@
 
 ### 最新动态
 
-- **[2026-12]** RSInfer 技术报告 *RSInfer: Rethinking Inference Infrastructure When AI Agents Become the Systems Engineers* 现已正式发布！点击阅读完整 PDF：**[技术报告（PDF）](doc/RSInfer_Technical_Report.pdf)**。
+- **[2026-12]** RSInfer 技术报告 *RSInfer: Rethinking Inference Infrastructure When AI Agents Become the Systems Engineers* 现已正式发布！点击阅读完整 PDF：**[技术报告（arXiv 2612.05815）](https://arxiv.org/pdf/2612.05815v1)**。
 
 ![RSInfer 全景概览](doc/figures/fig1_headline.png)
 
@@ -297,12 +297,14 @@ master  (通用微内核底座 + Qwen3.8 / DS-V4.1 参考样例 + 共享基础�
 如果 RSInfer 对你的研究或工程有所帮助，欢迎引用我们的技术报告：
 
 ```bibtex
-@techreport{wu2026rsinfer,
-  title   = {RSInfer: Rethinking Inference Infrastructure When AI Agents Become the Systems Engineers},
-  author  = {Tianyuan Wu and Wei Gao and Ruibo Fan and Chaokun Chang and Hanfeng Lu and Yuechen Tao and Yinghao Yu and Wei Wang},
-  institution = {HKUST and Alibaba Group},
-  year    = {2026},
-  url     = {https://github.com/open-agent-infra/RSInfer}
+@misc{wu2026rsinfer,
+      title={RSInfer: Re-architecting LLM Serving Engines for Fast, Safe, and Accountable Self-Improvement}, 
+      author={Tianyuan Wu and Wei Gao and Ruibo Fan and Chaokun Chang and Hanfeng Lu and Yuechen Tao and Yinghao Yu and Wei Wang},
+      year={2026},
+      eprint={2612.05815},
+      archivePrefix={arXiv},
+      primaryClass={cs.DC},
+      url={https://arxiv.org/abs/2612.05815}, 
 }
 ```
 
