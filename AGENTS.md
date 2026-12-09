@@ -6,6 +6,8 @@
 
 **涉及模块化包管理（`core + packages`、工作区安装/校验/导出/发布、`pkg adapt` 跨硬件适配或自建仓库）时，读 [`.claude/skills/rsinfer-packages/SKILL.md`](.claude/skills/rsinfer-packages/SKILL.md)**。
 
+**向 RSInfer 移植新模型架构（从 SGLang / vLLM 拆分四层单元包、精度对齐与性能追平基线）时，读 [`.claude/skills/port-model-to-rsinfer/SKILL.md`](.claude/skills/port-model-to-rsinfer/SKILL.md)**。
+
 ## 框架改动
 
 - 做单元、模型、kernel、部署或文档任务时，优先在对应实现中完成。框架本体的边界以 `engine/framework.toml` 为准；不要顺手修改框架里的注释、诊断文案、格式或做无关重构。
