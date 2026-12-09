@@ -187,6 +187,13 @@ AGENTS.md 规定默认这样开发：把引擎拉起来，改完用 `apply` 生�
   - `$A stop --run <目录>`：停引擎，等它的进程全部退出，到时限（默认 60 秒）还没退的 kill 掉；
   - 同一个运行目录里已经有引擎在跑时，`serve` 会拒绝；若旧引擎已停止且无残留进程，重新 `serve` 到同一 `--run` 目录会自动清理旧的 `<run>/host-a/snapshots/.run/` 目录。
 - 控制面地址：`serve` 会在 stderr 实时打印人类可读启动日志（启动参数 banner、各进程日志里程碑、`core.plan` CUDA Graph/backend 摘要、失败时的 `diagnostics` 以及最终 `engine up: ... (control <地址>)`），并保留完整原始结构化日志在 `<run>/engine.log` 与 `<run>/control/control.json`。用 `$A control` 就不用自己找地址。
+- **高危必查 — 确认 CUDA Graph 真的开了，严防 `auto` 静默回退 eager**：
+  - `plan.cuda_graph = auto` 不会在录图失败时中止启动或 `control apply`，以下情况都会**静默回退到 eager**（吞吐掉数倍却不报错）：
+    1. **图显存超默认预算**（`plan.graph_memory_bytes` 默认仅 `1 GiB = 1073741824`）：大模型或开投机解码（MTP/EAGLE 同时录 verify + draft 图）极易超限。例如 64 层 `Qwen3.8` 开 MTP 时，12 桶 `verify+draft` 图约占 `~1.12 GiB`（`1,203,765,248` B），`auto` 下会直接放弃全部桶并退回 eager；传 `--graph-memory-bytes 2147483648`（或热改 `{"plan.graph_memory_bytes": 2147483648}`）即可正常录图。
+    2. **命中不可捕获算子（`capturable=False`）或捕获期出错**（如新接算子未支持 graph capture）。
+    3. **桶覆盖不足或依赖过期（`StaleGraph`）**：实际并发超过已录 `plan.graph_buckets` 上限，或热改/运行期依赖变化导致图过期。
+  - **每次 `serve` 或 `control apply` 后务必核对**：看 `serve` stderr 里的 `CUDA Graph: captured ...`（切忌忽略 `CUDA Graph: off (mode=auto, reason=...)`），或在热改后检查 `<run>/host-a/snapshots/.run/worker-*/log` 里**最后一条** `core.plan: {...}` JSON，确认 `cuda_graph.buckets` 非空、`reason` 为 `""`（开 MTP 时同时确认 `verify`/`draft`）。
+  - **性能测试与录图验收一律用 `--cuda-graph required`**（注意：`required` 要求 `plan.graph_buckets` 必须覆盖 `batch.max_rows`，例如 `--max-rows 64` 配合默认桶，或小桶测试时同步传 `--max-rows 4 --graph-buckets 1 2 4`），让超预算、不可捕获算子或 `StaleGraph` 在启动/首步直接 fail-fast。
 - 引擎的源码是 `--workspace`（或 `--source`）指向的工作区里的 `engine/`，各进程从按身份物化的快照目录加载它。
 - 各进程的日志：`<run>/host-a/snapshots/.run/<角色>-<编号>-<n>/log`；控制面和节点代理的原始日志在 `<run>/engine.log`。
 - 想用这张卡跑其他 GPU 任务又不想停引擎：`$A sleep`，见下面「让出显存」。
@@ -245,7 +252,9 @@ $A control status                               # 也可以是 introspect（单�
 - 打开：冷启动 `serve --speculative-algorithm EAGLE`（还有 `--speculative-num-steps` 等，和 SGLang 同名，默认 3、1、4），或者在跑着的引擎上 `$A control apply --config '{"spec.algorithm": "eagle"}'`：调度宿主重载 `core.sched`、`core.state.alloc`，worker 重载模型、GDN 存储和后端、executor，几秒。关掉是把它改回 `""`。checkpoint 里要有 `mtp.*`；`$A checkpoint` 生成的有（随机的）。
 - 打开以后正常的现象：KV 页变少（草稿模型的那层 attention 也占页）、GDN 槽变少（验证要的中间状态先从预算里扣）；`core.plan` 录的是验证步的 graph（日志里 `"verify": true`），不录 decode 的；还录草稿模型的 decode forward 和验证步之后的草稿扩展（`"draft": true`）。草稿扩展用验证步 prepare 好的 attention metadata，只跟在回放过的验证步后面回放。
 - 随机权重的 MTP 几乎什么都不接受，所以本机上开投机更慢，这是对的：4 层时 LM head 占满带宽（mtp.md §6.4）。要看接受多个 token 的路径，测试里用 `Oracle` 换掉 `models.qwen38` 实例的 `draft_forward`；录了 graph 的，换掉以后还要重载 `core.plan`，否则回放的还是录 graph 时的草稿模型；`Oracle` 只用张量运算，graph 录得进去。
-- **投机的 graph 有没有真在用**：用 `plan.cuda_graph = required`（`--cuda-graph required`）冷启动。graph 过期时，第一个投机步就报 `StaleGraph`（草稿、验证、草稿扩展都这样），不会悄悄退回 eager。2026-11-13 的第一版里，graph 一录完就过期，`auto` 下全退回了 eager。我在 4090 D 上没查出来，是 Codex 在 SM100 上发现的（`doc/evaluations/mtp-sm100.md`），原因见下一节第 11 条。
+- **投机的 graph 有没有真在用（极易踩坑，必查）**：
+  - 开 MTP/EAGLE 会同时录制 `verify`、`draft_extend` 和 `draft` 三类图，显存占用明显高于普通 decode，极易撞上默认的 `plan.graph_memory_bytes = 1 GiB`（例如 64 层 `Qwen3.8` 开 MTP 录 12 桶约需 `~1.12 GiB`），导致 `plan.cuda_graph = auto` **静默回退 eager**！务必调大 `--graph-memory-bytes 2147483648`（或热改 `{"plan.graph_memory_bytes": 2147483648}`）并检查 worker 日志最新一条 `core.plan:` 中 `cuda_graph.buckets` 非空、`reason == ""`、`verify`/`draft` 为 `true`。
+  - 验收时用 `plan.cuda_graph = required`（`--cuda-graph required`，确保 `--graph-buckets` 覆盖 `--max-rows`）冷启动：图显存不够会在启动时直接报错，graph 过期时第一个投机步就报 `StaleGraph`（草稿、验证、草稿扩展都这样），不会悄悄退回 eager。2026-11-13 的第一版里，graph 一录完就过期，`auto` 下全退回了 eager，直到在 SM100 上排查才发现（`doc/evaluations/mtp-sm100.md`），原因见下一节第 11 条。
 - 开投机前后文本不同时，先分清是 kernel 的数值还是 bug：用 fp32，并且两边都 `--set gdn.backend=reference --set attn.backend=reference`，再比。2026-11-13 就是这样查出开重叠时清掉刚 prefill 完的 GDN 状态那个 bug（只在 GPU 上、请求一个一个来时出现）。
 
 ### 撤回没成功、引擎要求恢复的时候
@@ -349,4 +358,4 @@ $A control status                               # 也可以是 introspect（单�
 
 - 停引擎用 `$A stop --run <目录>`。别自己按命令行找进程杀：`pkill -f` 会匹配到发命令的 shell 自己；`ps | grep` 可能先匹配到外层启动 `serve` 的那个进程，杀了它，控制面和它起的进程都还在，显存也不放。`stop` 按进程参数精确地找：控制面的 `--state-dir <run>/control`，节点代理和进程宿主参数里 `<run>/host-a/` 下的路径（快照、spec）；运行目录下面另一个目录里的引擎不算它的。
 - GPU 上的第一步可能很慢；超时都按 `--timeout` 放长了。
-- `$A checkpoint` 生成的 checkpoint 很大（27B 结构的 4 层约 7.6 GiB），用完删掉；快照目录是只读的，删之前先 `chmod -R u+w`。
+- `$A checkpoint` 生成的 checkpoint 很大（27B 结构的 4 层约 7.6 GiB），用完删掉；快照目录是只读的，删之前先 `chmod -R u+w`。另注：`$A checkpoint --config <目录>` 仅在源目录已有 tokenizer 文件时才会一并拷贝（缺失时不会报错提醒）；若源目录只有 `config.json`，`serve` 时需额外传 `--tokenizer <与词表匹配的 tokenizer 目录>`。

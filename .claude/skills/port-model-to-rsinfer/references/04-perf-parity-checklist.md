@@ -33,11 +33,16 @@
 
 > 以下条目整理自多个混合架构与 MoE 模型（含 `qwen38`、`ds1017` 及混合线性/稀疏注意力 MoE 模型）迁移过程中实际遇过的性能差距。**它们不是所有新模型都必须照搬的固定清单**，但当你在 profiler 里看到类似症状时，可以直接作为排查线索：
 
-### 案例 1：Decode 落后基线一个数量级（5×–12×）→ 检查 CUDA Graph 与图外拷贝
-- **症状**：batch 翻 4 倍单步耗时几乎不涨，或者 `core.plan:` 显示某算子 `capturable=False` 导致退回 eager。
+### 案例 1：Decode 落后基线一个数量级（5×–12×）→ 先查 CUDA Graph 是否静默回退 eager，再查图外拷贝
+- **症状**：batch 翻 4 倍单步耗时几乎不涨，或者引擎看起来正常启动、热改成功，实际上在 `plan.cuda_graph = auto` 下**静默退回了 eager**。
+- **高频静默回退原因（已多次踩坑，每次 `serve` 和 `control apply` 后必查）**：
+  1. **图显存超过 `plan.graph_memory_bytes` 默认值（`1 GiB`）**：大模型全层或开启投机解码（MTP/EAGLE 同时录 verify + draft 图）极易超限——例如 64 层 `Qwen3.8` 开 MTP 录 12 桶约需 `~1.12 GiB`，`auto` 下会直接放弃录图静默退回 eager；调大 `--graph-memory-bytes 2147483648`（或更大）即可录图；
+  2. **存在 `capturable=False` 算子或捕获期异常**：`core.plan:` 里会出现 `buckets: []` 和非空 `reason`；
+  3. **桶覆盖不足或依赖过期（`StaleGraph`）**：实际并发超出 `plan.graph_buckets`，或依赖代次变化导致图过期，`auto` 下同样静默退回 eager。
 - **排查与对齐**：
-  - 消除每步在 Python 循环里动态重排/拷贝历史缓存的写法，把元数据做成**原地页表 + 固定容量静态 buffer**；
-  - 接通 `core.plan` 的全量 Decode CUDA Graph（`plan.cuda_graph=auto` / 合适 `plan.graph_buckets`）。
+  - 每次冷启动看 stderr 的 `CUDA Graph: captured ...` 摘要，每次 `control apply` 后看 `<run>/host-a/snapshots/.run/worker-*/log` **最后一条** `core.plan:` JSON，确认 `cuda_graph.buckets` 非空且 `reason == ""`；
+  - 跑基准或验收录图时**改用 `--cuda-graph required`**（并确保 `--graph-buckets` 覆盖 `--max-rows`，如 `--max-rows 4 --graph-buckets 1 2 4`），让任何超预算、不可捕获或 `StaleGraph` 直接报错暴露；
+  - 消除每步在 Python 循环里动态重排/拷贝历史缓存的写法，把元数据做成**原地页表 + 固定容量静态 buffer**，接通 `core.plan` 的全量 Decode CUDA Graph。
 
 ### 案例 2：采样器 / 标量 Cast / 派生 Scale 占去数毫秒 → 检查融合采样与加载期预计算
 - **症状**：Profiler 里看到大量零碎的 `.float()`、`direct_copy`、`.max()` reduction，或大词表 `torch.sort` 采样耗时达 1–3 ms。
@@ -68,4 +73,5 @@
 - **症状**：无投机纯 Decode 追平了，但目标线上服务实际跑的是投机解码或 Multi-Rank EP。
 - **排查与对齐**：
   - 链式 EAGLE 复用裸核 `executors/pytorch/spec.py`（见 [doc/specs/mtp.md](../../../../doc/specs/mtp.md)）并在循环状态 backend 上实现 `CommitBackend`；非链式或需要融合草稿 CUDA Graph 的投机算法通过 `model.spec_plugin`（`SpecPlugin`）接入。严格对齐 `num_steps` / `topk` / `num_draft_tokens`，同时对比 **吞吐、单步延迟、平均接受长度 (`accept_len`) 和剩余 KV 显存**；
+  - **开投机后务必复核 CUDA Graph 未因默认 `1 GiB` 预算静默回退 eager**：verify + draft 多套图显存开销显著增大（如 64 层 `Qwen3.8` MTP 12 桶需 `~1.12 GiB` > 默认 `1 GiB`），记得按需提高 `--graph-memory-bytes`（如 `2147483648`）并用 `--cuda-graph required` 验收；
   - 多卡 EP 模型（参考 `ds1017`）注意对标 `WORKER_ENV`（如 `CUDA_SCALE_LAUNCH_QUEUES=4x`）、无请求 rank 的 `IdleCaptureModel`（`idle()` / `capture_idle()`）、融合 MoE 进图条件以及 `sched.*` 重叠参数。

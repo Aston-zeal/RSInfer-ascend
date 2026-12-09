@@ -69,10 +69,11 @@ description: Port a new LLM architecture (e.g., Llama, Qwen, DeepSeek, or hybrid
 ### Stage 4：冻结基线 + 剖析驱动的性能追平
 - **冻结公平基线**：用**真实语料**（如开源代码仓库拼接、真实长文本，**不要仅用随机 token**，避免 MoE 路由坍缩和虚假投机接受率）在同一硬件与同等线上配置下测出 SGLang / vLLM 基线并冻结。详见 [05-benchmark-and-fairness.md](references/05-benchmark-and-fairness.md)。
 - **剖析驱动、按差距归因逐项对齐**：
-  1. 先用无探针 `StepStats` 看 `device_ms` / `host_ms` / `idle_before_ms`，分清瓶颈在 **Host/调度/launch**、**GPU 单步计算** 还是 **显存/状态拷贝**；
-  2. 再用临时 `torch.profiler` 拆解 GPU Kernel 耗时，与上游源码逐项比对“上游启用了什么机制、我们是不是没接全”；
-  3. 逐轮热改验证，**任何看似更快的算子都必须 L2-cold 实测对比**（切忌盲信手写 CUDA 一定比 Triton 快）；
-  4. 无投机形态追平后，如果目标部署启用了投机解码（如 MTP/EAGLE 或 `SpecPlugin`）或多卡并行，再按同等超参对齐并复测。
+  1. **先确认 CUDA Graph 真的开启（绝不带着静默 eager 跑压测）**：检查 `serve` 的 `CUDA Graph:` 摘要或 worker 日志最后一条 `core.plan:`（`buckets` 非空、`reason == ""`；注意默认 `plan.graph_memory_bytes = 1 GiB` 在大模型开 MTP 时极易超限回退 eager，需调大 `--graph-memory-bytes`），验收时优先用 `--cuda-graph required`；
+  2. 再用无探针 `StepStats` 看 `device_ms` / `host_ms` / `idle_before_ms`，分清瓶颈在 **Host/调度/launch**、**GPU 单步计算** 还是 **显存/状态拷贝**；
+  3. 再用临时 `torch.profiler` 拆解 GPU Kernel 耗时，与上游源码逐项比对“上游启用了什么机制、我们是不是没接全”；
+  4. 逐轮热改验证，**任何看似更快的算子都必须 L2-cold 实测对比**（切忌盲信手写 CUDA 一定比 Triton 快）；
+  5. 无投机形态追平后，如果目标部署启用了投机解码（如 MTP/EAGLE 或 `SpecPlugin`）或多卡并行，再按同等超参对齐并复测。
 - 具体剖析套路与典型性能差距排查案例（**仅作参考线索，按当前模型实际 profile 决策，不要机械照搬**）见 [04-perf-parity-checklist.md](references/04-perf-parity-checklist.md)。
 - **门禁 G4**：
   - 真实语料下 Prefill 与 Decode（含目标投机/并行形态）全并发区间达到基线 **97%–100%+**，且精度对照无退化。

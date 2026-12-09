@@ -17,6 +17,7 @@
 ## 开发方式：在跑着的引擎上热改（2026-11-10）
 
 - 默认这样开发：按这次需要把引擎拉起来，改完用 `apply` 生效，而不是每次改完都冷启动。开发本身也就是在测热更新机制（变更协议、单元运行时的重载、`core.deps` 的计划）。怎么起、怎么改、哪些行为是正常的，见 skill「在跑着的引擎上热改」。
+- **每次起引擎或 `control apply` 后必须核查 CUDA Graph 是否真的生效（高危坑：静默回退 eager）**：`plan.cuda_graph = auto` 在图显存超限（`plan.graph_memory_bytes` 默认仅 `1 GiB`，例如 64 层 `Qwen3.8` 开 MTP 时 12 桶 `verify+draft` 图约需 `~1.12 GiB`，会直接放弃录图静默退回 eager，传 `--graph-memory-bytes 2147483648` 即可）、存在 `capturable=False` 算子、桶未覆盖当前 batch 或图过期（`StaleGraph`）时**不会报错，只会悄悄跑 eager**。启动后看 stderr 的 `CUDA Graph:` 摘要、热改后查 worker 日志（`<run>/host-a/snapshots/.run/worker-*/log`）最后一条 `core.plan:` JSON，确认 `cuda_graph.buckets` 非空且 `reason` 为空；做性能验证或确认录图时，用 `--cuda-graph required`（且 `--graph-buckets` 需覆盖 `--max-rows`）让任何回退或过期直接 fail-fast。
 - 排查和验证也先在引擎上做（2026-11-11）：把检查临时写进单元的代码里（写在另一份工作区里，不写进仓库；对照参照 kernel、存 logits、包 profiler），apply，发请求，读 worker 的日志；查完去掉再 apply。不要一上来就在 pytest 里另搭一套 worker 栈。做法、好处和注意点见 skill「在引擎里做检查」；最后要留下来的回归测试仍然写成 pytest。
 - 发现更新机制本身的问题（热改以后跑的不是新代码、计划不对、撤回不干净、热改和冷启动结果不同等），在 `doc/framework-bugs/` 写一份报告，格式见那里的 `README.md`。
 - 实在绕不过去，就重启引擎，退回每次冷启动的开发方式，并在报告里写明。

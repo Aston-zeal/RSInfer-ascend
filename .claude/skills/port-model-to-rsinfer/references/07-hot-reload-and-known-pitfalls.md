@@ -37,13 +37,18 @@
 
 ## 三、常见环境与测试避坑
 
-1. **不要在 macOS 上跑全量测试**：
+1. **高危必查 — 严防 `plan.cuda_graph = auto` 静默回退 eager（已多次踩坑）**：
+   - `auto` 模式下，只要触发**图显存超过 `plan.graph_memory_bytes` 默认 `1 GiB`**（典型如 64 层 `Qwen3.8` 开 MTP 录 12 桶 `verify+draft` 图需 `~1.12 GiB`，需传 `--graph-memory-bytes 2147483648`）、命中 `capturable=False` 算子、并发超出 `plan.graph_buckets` 或热改后图过期（`StaleGraph`），引擎都会**不报错并静默退回 eager**。
+   - **习惯动作**：每次 `serve` 盯紧 stderr 的 `CUDA Graph: captured ...` 行，每次 `control apply` 后查 `<run>/host-a/snapshots/.run/worker-*/log` **最后一条** `core.plan:` JSON（确认 `cuda_graph.buckets` 非空且 `reason == ""`）；做性能验证或确认录图生效时直接用 `--cuda-graph required`（注意 `--graph-buckets` 必须覆盖 `--max-rows`）。
+2. **不要在 macOS 上跑全量测试**：
    - `ipc/test_streams.py::test_slow_consumer_blocks_the_producer[tcp]` 在 macOS 上偶发失败，且重型框架/IPC 并发测试容易超时遗留子进程；提交前全量 `uv run pyright`、`uv run pytest -n 8` 与 `rsinfer pkg verify --pyright --pytest` 务必在 **Linux** 上跑。
-2. **多引擎同机限制 OpenMP 线程数**：
+3. **多引擎同机限制 OpenMP 线程数**：
    - 在高核数物理机上同时起多个引擎（或测试进程）时，设置 `OMP_NUM_THREADS=4 MKL_NUM_THREADS=4`（CI 中设为 `1`），防止数百上千个 OpenMP 线程在 CUDA Graph 准备期互相拖死。
-3. **测试隔离注意第三方原生库**：
+4. **测试隔离注意第三方原生库**：
    - FlashInfer 原生扩展在同一进程内不能反复清除重 import，CuTe DSL 子模块被清理后再次 import 可能触发编译异常；编写 GPU 测试时需保留其模块缓存。
-4. **不要留下 `# PROBE` 临时代码**：
+5. **不要留下 `# PROBE` 临时代码**：
    - `tests/scenarios/test_no_temporary_checks.py` 会扫描 `engine/`，提交前务必移除所有临时探针与调试 dump。
-5. **共享机器礼仪**：
+6. **`rsinfer checkpoint` 不会提醒缺失 tokenizer**：
+   - `rsinfer checkpoint --config <目录>` 只在源目录已有 tokenizer 文件时才会拷贝它们；若源目录仅含 `config.json`，`serve` 时记得额外传 `--tokenizer <与词表匹配的 tokenizer 目录>`。
+7. **共享机器礼仪**：
    - 清理进程前先用 `ps` / `nvidia-smi` 看清 GPU 和端口占用，只停止自己启动的引擎与临时进程，绝不误杀他人的常驻服务。
