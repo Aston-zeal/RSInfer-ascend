@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -38,13 +38,25 @@ def verify_workspace(
     run_pytest: bool = False,
     repo_root: Path | None = None,
     allow_multiple_models: bool | None = None,
+    on_start: Callable[[str], None] | None = None,
+    on_gate: Callable[[GateResult], None] | None = None,
 ) -> VerifyReport:
     """Run Gate 0 (lockfile/layout) + Gate 1 (static ``check_tree``) + optional Gate 2/3."""
     ws = workspace.resolve()
     engine_dir = ws / "engine"
     gates: list[GateResult] = []
 
+    def _start(gate: str) -> None:
+        if on_start is not None:
+            on_start(gate)
+
+    def _emit(result: GateResult) -> None:
+        gates.append(result)
+        if on_gate is not None:
+            on_gate(result)
+
     # Gate 0: Workspace structure & lockfile integrity
+    _start("gate0.layout")
     g0_errors: list[str] = []
     if not (engine_dir / "framework.toml").is_file():
         g0_errors.append(f"missing core framework.toml under {engine_dir}")
@@ -63,7 +75,7 @@ def verify_workspace(
                     loaded_pkgs.append(load_package(lp.root))
                 except ValueError as exc:
                     g0_errors.append(str(exc))
-    gates.append(
+    _emit(
         GateResult(
             gate="gate0.layout",
             ok=not g0_errors,
@@ -80,10 +92,11 @@ def verify_workspace(
         else bool(lock is not None and lock.allow_multiple_models)
     )
     # Gate 1: RSInfer static manifest / import / config / service graph & conflict check
+    _start("gate1.check_tree")
     g1_errors, g1_warnings, roles_checked = _gate1_check_tree(
         engine_dir, allow_multiple_models=effective_multi
     )
-    gates.append(
+    _emit(
         GateResult(
             gate="gate1.check_tree",
             ok=not g1_errors,
@@ -100,14 +113,15 @@ def verify_workspace(
 
     # Gate 2: Optional pyright against candidate engine_dir
     if run_pyright:
-        g2 = _gate2_pyright(engine_dir, effective_repo)
-        gates.append(g2)
+        _start("gate2.pyright")
+        _emit(_gate2_pyright(engine_dir, effective_repo))
 
     # Gate 3: Optional package verify pytest suites isolated to candidate engine_dir
     if run_pytest:
+        _start("gate3.pytest")
         test_paths, missing = _collect_verify_tests(loaded_pkgs)
         if missing:
-            gates.append(
+            _emit(
                 GateResult(
                     gate="gate3.pytest",
                     ok=False,
@@ -116,7 +130,7 @@ def verify_workspace(
                 )
             )
         else:
-            gates.append(_gate3_pytest(test_paths, engine_dir, effective_repo))
+            _emit(_gate3_pytest(test_paths, engine_dir, effective_repo))
 
     return VerifyReport(ok=all(g.ok for g in gates), gates=tuple(gates))
 

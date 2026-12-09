@@ -33,7 +33,7 @@ from .registry import (
 from .registry_server import RegistryServer
 from .resolver import _select_variant, resolve_packages
 from .static_registry import build_static_registry
-from .verify import VerifyReport, verify_workspace
+from .verify import GateResult, VerifyReport, verify_workspace
 from .versioning import is_prerelease, parse_requirement
 from .workspace import (
     Lockfile,
@@ -1284,19 +1284,33 @@ def _cmd_remove_locked(args: argparse.Namespace, repo_root: Path) -> int:
 
 
 def cmd_verify(args: argparse.Namespace, repo_root: Path) -> int:
+    if args.json:
+        rep = verify_workspace(
+            args.workspace,
+            run_pyright=args.pyright,
+            run_pytest=args.pytest,
+            repo_root=repo_root,
+        )
+        print(json.dumps(_verify_payload(rep), indent=2))
+        return 0 if rep.ok else 1
+
+    def _on_start(gate: str) -> None:
+        if gate in ("gate2.pyright", "gate3.pytest"):
+            print(f"Running {gate} ...", file=sys.stderr, flush=True)
+
+    def _on_gate(g: GateResult) -> None:
+        print(f"[{'PASS' if g.ok else 'FAIL'}] {g.gate}: {g.summary}", flush=True)
+        for d in g.details:
+            print(f"  {d}", file=sys.stderr, flush=True)
+
     rep = verify_workspace(
         args.workspace,
         run_pyright=args.pyright,
         run_pytest=args.pytest,
         repo_root=repo_root,
+        on_start=_on_start,
+        on_gate=_on_gate,
     )
-    if args.json:
-        print(json.dumps(_verify_payload(rep), indent=2))
-    else:
-        for g in rep.gates:
-            print(f"[{'PASS' if g.ok else 'FAIL'}] {g.gate}: {g.summary}")
-            for d in g.details:
-                print(f"  {d}", file=sys.stderr)
     return 0 if rep.ok else 1
 
 

@@ -38,7 +38,7 @@ import types
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TextIO
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO), str(REPO / "engine")]
@@ -429,6 +429,293 @@ def _stop_with_parent() -> None:
         ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
 
 
+def _cleanup_stale_run_dirs(run: Path) -> None:
+    """Remove leftover per-process run directories from an earlier stopped engine.
+
+    NodeAgent names spawned process directories ``<role>-<index>-<n>`` starting from 0
+    with ``mkdir(exist_ok=False)``. Once ``engine_processes`` confirms nothing is running
+    in ``run``, clearing ``<run>/<HOST>/snapshots/.run`` lets ``serve`` cleanly reuse the
+    same ``--run`` directory while preserving content-addressed snapshots and control logs.
+    """
+    proc_runs = run / HOST / "snapshots" / ".run"
+    if proc_runs.exists():
+        shutil.rmtree(proc_runs)
+
+
+def _proc_label(dirname: str) -> str:
+    """Shorten a nodeagent process run dir name (e.g. ``worker-0-2`` -> ``worker-0``)."""
+    base, sep, suffix = dirname.rpartition("-")
+    return base if sep and suffix.isdigit() else dirname
+
+
+def _format_bytes(num_bytes: int | float) -> str:
+    if num_bytes >= 0.1 * (1024**3):
+        return f"{num_bytes / (1024**3):.2f} GiB"
+    return f"{num_bytes / (1024**2):.1f} MiB"
+
+
+def _format_core_plan_line(payload: str) -> list[str]:
+    """Turn a worker's raw ``core.plan: {json}`` line into human-readable summary lines."""
+    try:
+        data = json.loads(payload)
+    except json.JSONDecodeError:
+        return [f"core.plan: {payload[:240]}..." if len(payload) > 240 else f"core.plan: {payload}"]
+    if not isinstance(data, dict):
+        return [f"core.plan: {data}"]
+
+    lines: list[str] = []
+    platform = str(data.get("platform", "unknown"))
+    raw_device = data.get("device")
+    device = [str(d) for d in raw_device if str(d) != platform] if isinstance(raw_device, list) else []
+    dev_part = f" ({', '.join(device)})" if device else ""
+    states = data.get("states")
+    state_part = f" | states={', '.join(str(k) for k in states)}" if isinstance(states, dict) and states else ""
+    lines.append(f"Execution plan: platform={platform}{dev_part}{state_part}")
+
+    cg = data.get("cuda_graph")
+    has_graphs = False
+    if isinstance(cg, dict):
+        mode = str(cg.get("mode", "?"))
+        raw_buckets = cg.get("buckets")
+        buckets = [int(b) for b in raw_buckets if isinstance(b, int)] if isinstance(raw_buckets, list) else []
+        reason = str(cg.get("reason") or "")
+        if buckets:
+            has_graphs = True
+            lo, hi = min(buckets), max(buckets)
+            span = f"[{lo}..{hi}]" if lo != hi else f"[{lo}]"
+            extras: list[str] = []
+            spec_tags = [tag for tag in ("verify", "draft") if cg.get(tag)]
+            if spec_tags:
+                extras.append("+".join(spec_tags))
+            kept = cg.get("kept_bytes")
+            if isinstance(kept, (int, float)) and kept > 0:
+                extras.append(f"kept {_format_bytes(kept)}")
+            secs = cg.get("seconds")
+            if isinstance(secs, dict) and secs:
+                total_s = sum(float(v) for v in secs.values() if isinstance(v, (int, float)))
+                extras.append(f"{total_s:.1f}s")
+            elif isinstance(secs, (int, float)):
+                extras.append(f"{secs:.1f}s")
+            extra_part = f" ({', '.join(extras)})" if extras else ""
+            lines.append(f"CUDA Graph: captured {len(buckets)} bucket(s) {span}{extra_part}")
+        else:
+            reason_part = f", reason={reason}" if reason else ""
+            lines.append(f"CUDA Graph: off (mode={mode}{reason_part})")
+
+    phase = "graph" if has_graphs and isinstance(data.get("graph"), dict) else "decode"
+    phase_map = data.get(phase)
+    if isinstance(phase_map, dict) and phase_map:
+        parts: list[str] = []
+        for svc, chosen in sorted(phase_map.items()):
+            if not isinstance(chosen, dict) or not chosen:
+                continue
+            short_svc = str(svc).removeprefix("layers.").removesuffix("@1")
+            ops = {str(k): str(v) for k, v in chosen.items() if v}
+            if not ops:
+                continue
+            if "backend" in ops and len(ops) == 1:
+                parts.append(f"{short_svc}={ops['backend']}")
+            else:
+                non_backend = [f"{k}={v}" for k, v in sorted(ops.items()) if k != "backend"]
+                summary = ", ".join(non_backend) if non_backend else ops.get("backend", "")
+                if summary:
+                    parts.append(f"{short_svc}({summary})")
+        if parts:
+            joined = "; ".join(parts)
+            if len(joined) > 260:
+                joined = joined[:257] + "..."
+            lines.append(f"Backends ({phase}): {joined}")
+    return lines
+
+
+def _format_control_diagnostics(result: Any, *, max_items: int = 20) -> list[str]:
+    """Extract concise human-readable diagnostics from ``control/control.json``'s ``result``."""
+    raw_diags: list[Any] = []
+    if isinstance(result, list):
+        raw_diags = result
+    elif isinstance(result, dict):
+        diags = result.get("diagnostics")
+        if isinstance(diags, list):
+            raw_diags = diags
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_diags:
+        if not isinstance(item, dict):
+            continue
+        code = str(item.get("code") or "")
+        comp = str(item.get("component") or "")
+        phase = str(item.get("phase") or "")
+        subj = str(item.get("subject") or "")
+        reason = str(item.get("reason") or "")
+        hint = str(item.get("hint") or "")
+        loc = "/".join(p for p in (comp, phase) if p)
+        head_parts = [p for p in (f"[{code}]" if code else "", loc, f"({subj})" if subj else "") if p]
+        head = " ".join(head_parts)
+        line = f"  - {head}: {reason}" if head else f"  - {reason}"
+        if line in seen:
+            continue
+        seen.add(line)
+        if len(seen) > max_items:
+            continue
+        out.append(line)
+        if hint:
+            out.append(f"      hint: {hint}")
+    extra = len(seen) - max_items
+    if extra > 0:
+        out.append(f"  ... (+{extra} more diagnostic(s) in control/control.json)")
+    return out
+
+
+def _read_control_json(control: Path, proc: subprocess.Popen[bytes]) -> dict[str, Any]:
+    """Read ``control.json``, briefly retrying if the control plane is mid-write."""
+    for attempt in range(10):
+        try:
+            data = json.loads(control.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, json.JSONDecodeError):
+            if attempt == 9 or proc.poll() is not None:
+                raise
+        time.sleep(0.1)
+    raise RuntimeError(f"failed to read {control}")
+
+
+class _StartupProgress:
+    """Streams human-readable startup progress from nodeagent process logs to stderr.
+
+    All original structured logs (``<run>/engine.log``, ``control/control.json``, and
+    ``snapshots/.run/*/log``) remain untouched on disk.
+    """
+
+    def __init__(
+        self,
+        run: Path,
+        engine_log: Path,
+        *,
+        engine_log_offset: int,
+        started: float,
+        stream: TextIO | None = None,
+        heartbeat_s: float = 15.0,
+    ) -> None:
+        self._run_root = run / HOST / "snapshots" / ".run"
+        self._engine_log = engine_log
+        self._started = started
+        self._stream: TextIO = stream if stream is not None else sys.stderr
+        self._heartbeat_s = heartbeat_s
+        self._seen_procs: set[str] = set()
+        self._offsets: dict[Path, int] = {engine_log: engine_log_offset}
+        self._partials: dict[Path, str] = {}
+        self._last_output = started
+
+    def _elapsed(self) -> float:
+        return max(0.0, time.monotonic() - self._started)
+
+    def _write(self, line: str) -> None:
+        print(line, file=self._stream, flush=True)
+        self._last_output = time.monotonic()
+
+    def print_banner(self, args: argparse.Namespace, recipe: types.ModuleType, url: str, run: Path) -> None:
+        served = args.served_model_name or recipe.SERVED_NAME
+        model_path = Path(args.model).resolve()
+        weights_desc = "dummy" if args.dummy else "real"
+        if args.layers:
+            weights_desc += f", layers={args.layers}"
+        if args.device == "cuda":
+            gpus = ",".join(str(g) for g in args.rank_gpus)
+            dev_desc = f"cuda (gpu={gpus}, ranks={len(args.rank_gpus)})"
+            cg_desc = args.cuda_graph
+        else:
+            dev_desc = f"{args.device} (ranks={len(args.rank_gpus)})"
+            cg_desc = "off"
+        hicache_desc = f"{args.hicache_size:g}GiB" if args.hicache_size > 0 else "off"
+        radix_desc = "off" if args.disable_radix_cache else "on"
+        overlap_desc = "on" if args.overlap else "off"
+        spec_part = f" | spec={args.speculative_algorithm}" if args.speculative_algorithm else ""
+        self._write(
+            "\n".join(
+                [
+                    "[RSInfer] Starting engine",
+                    f"  model:      {served} ({model_path})",
+                    f"  recipe:     {recipe.NAME} | weights: {weights_desc} | device: {dev_desc}",
+                    f"  workspace:  {args.source.resolve()}",
+                    f"  runtime:    cuda_graph={cg_desc} | hicache={hicache_desc} | radix_cache={radix_desc} | overlap={overlap_desc}{spec_part}",
+                    f"  endpoint:   {url} (run: {run})",
+                    f"  raw logs:   {self._engine_log}",
+                ]
+            )
+        )
+
+    def _read_new_lines(self, path: Path, *, final: bool = False) -> list[str]:
+        if not path.is_file():
+            return []
+        offset = self._offsets.get(path, 0)
+        try:
+            with path.open("rb") as fh:
+                fh.seek(offset)
+                chunk = fh.read()
+                self._offsets[path] = fh.tell()
+        except OSError:
+            return []
+        text = self._partials.pop(path, "") + chunk.decode("utf-8", errors="replace")
+        if not text:
+            return []
+        raw_lines = text.splitlines(keepends=True)
+        out: list[str] = []
+        for entry in raw_lines:
+            if entry.endswith(("\n", "\r")):
+                out.append(entry.rstrip("\r\n"))
+            elif final:
+                out.append(entry)
+            else:
+                self._partials[path] = entry
+        return out
+
+    def _emit_proc_line(self, label: str, raw: str) -> None:
+        stripped = raw.strip()
+        if not stripped:
+            return
+        prefix = f"[RSInfer +{self._elapsed():.1f}s] [{label}]"
+        if stripped.startswith("core.plan: "):
+            for formatted in _format_core_plan_line(stripped[len("core.plan: ") :]):
+                self._write(f"{prefix} {formatted}")
+            return
+        if len(stripped) > 400 and stripped.startswith("{") and stripped.endswith("}"):
+            self._write(f"{prefix} (JSON payload, {len(stripped)} bytes; see {self._run_root})")
+            return
+        self._write(f"{prefix} {raw.rstrip()}")
+
+    def poll(self, *, final: bool = False) -> None:
+        if self._run_root.is_dir():
+            try:
+                dirs = sorted(p for p in self._run_root.iterdir() if p.is_dir())
+            except OSError:
+                dirs = []
+            new_labels: list[str] = []
+            for pdir in dirs:
+                if pdir.name not in self._seen_procs:
+                    self._seen_procs.add(pdir.name)
+                    new_labels.append(_proc_label(pdir.name))
+            if new_labels:
+                self._write(f"[RSInfer +{self._elapsed():.1f}s] Spawned {', '.join(new_labels)}")
+            for pdir in dirs:
+                label = _proc_label(pdir.name)
+                for line in self._read_new_lines(pdir / "log", final=final):
+                    self._emit_proc_line(label, line)
+
+        for line in self._read_new_lines(self._engine_log, final=final):
+            stripped = line.strip()
+            if not stripped or stripped.startswith('{"control":'):
+                continue
+            self._write(f"[RSInfer +{self._elapsed():.1f}s] [control] {line.rstrip()}")
+
+        if not final and (time.monotonic() - self._last_output) >= self._heartbeat_s:
+            self._write(
+                f"[RSInfer +{self._elapsed():.1f}s] Waiting for engine initialization "
+                "(compiling kernels / loading weights / capturing graphs)..."
+            )
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     args.model = args.model or args.model_option
     if not args.model:
@@ -445,35 +732,63 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if args.dry_run:
         print(" ".join(f"'{a}'" if " " in a or "{" in a else a for a in command))
         return 0
+    _cleanup_stale_run_dirs(run)
     control = run / "control" / "control.json"
     control.unlink(missing_ok=True)
-    log = None
-    if args.detach:
-        log = open(run / "engine.log", "ab")  # noqa: SIM115 - the engine writes to it after this command left
-        proc = subprocess.Popen(command, env=env(args.source), start_new_session=True, stdin=subprocess.DEVNULL,
-                                stdout=log, stderr=log)
-    else:
-        proc = subprocess.Popen(command, env=env(args.source), start_new_session=True, preexec_fn=_stop_with_parent)
-        signal.signal(signal.SIGINT, lambda *_: proc.send_signal(signal.SIGTERM))
-        signal.signal(signal.SIGTERM, lambda *_: proc.send_signal(signal.SIGTERM))
     url = f"http://{reachable(args.host)}:{args.port}"
+    engine_log = run / "engine.log"
+    engine_log_offset = engine_log.stat().st_size if engine_log.is_file() else 0
+    started_mono = time.monotonic()
+    progress = _StartupProgress(run, engine_log, engine_log_offset=engine_log_offset, started=started_mono)
+    progress.print_banner(args, recipe, url, run)
+
+    with open(engine_log, "ab") as log:
+        if args.detach:
+            proc = subprocess.Popen(command, env=env(args.source), start_new_session=True, stdin=subprocess.DEVNULL,
+                                    stdout=log, stderr=log)
+        else:
+            proc = subprocess.Popen(command, env=env(args.source), start_new_session=True,
+                                    preexec_fn=_stop_with_parent, stdout=log, stderr=log)
+            signal.signal(signal.SIGINT, lambda *_: proc.send_signal(signal.SIGTERM))
+            signal.signal(signal.SIGTERM, lambda *_: proc.send_signal(signal.SIGTERM))
+    served_name = args.served_model_name or recipe.SERVED_NAME
     record = {"pid": proc.pid, "url": url, "model": str(Path(args.model).resolve()), "recipe": recipe.NAME,
-              "served_model_name": args.served_model_name or recipe.SERVED_NAME, "source": str(args.source.resolve()),
+              "served_model_name": served_name, "source": str(args.source.resolve()),
               "detached": bool(args.detach), "started": time.time()}
     (run / ENGINE_FILE).write_text(json.dumps(record, indent=1))
     while proc.poll() is None and not control.exists():
-        time.sleep(0.5)
+        progress.poll()
+        time.sleep(0.25)
     if control.exists():
-        ready = json.loads(control.read_text())
-        ok = isinstance(ready["result"], dict) and ready["result"].get("status") == "committed"
+        progress.poll(final=True)
+        ready = _read_control_json(control, proc)
+        result = ready.get("result")
+        ok = isinstance(result, dict) and result.get("status") == "committed"
         (run / ENGINE_FILE).write_text(json.dumps({**record, "control": ready["control"]}, indent=1))
+        elapsed = max(0.0, time.monotonic() - started_mono)
+        if ok and isinstance(result, dict):
+            ident = str(result.get("new_identity") or "")
+            short_id = ident.removeprefix("sha256:")[:12]
+            id_suffix = f" (identity {short_id})" if short_id else ""
+            print(f"[RSInfer +{elapsed:.1f}s] Engine ready! Serving {served_name} at {url}{id_suffix}",
+                  file=sys.stderr, flush=True)
+        else:
+            status = result.get("status") if isinstance(result, dict) else "failed"
+            print(f"[RSInfer +{elapsed:.1f}s] Startup failed (status={status}):", file=sys.stderr, flush=True)
+            for diag_line in _format_control_diagnostics(result):
+                print(diag_line, file=sys.stderr, flush=True)
         print(f"engine {'up' if ok else 'failed'}: {url} (control {ready['control']})", file=sys.stderr, flush=True)
         if args.detach:
-            print(f"logs in {run / 'engine.log'}; stop it with: {prog()} stop --run {args.run}", file=sys.stderr)
+            print(f"logs in {engine_log}; stop it with: {prog()} stop --run {args.run}", file=sys.stderr, flush=True)
             return 0 if ok else 1
-    elif args.detach:
-        print(f"the engine exited with {proc.returncode} before it came up: see {run / 'engine.log'}", file=sys.stderr)
-        return 1
+        tail = "; press Ctrl-C to stop" if ok else ""
+        print(f"logs in {engine_log}{tail}", file=sys.stderr, flush=True)
+    else:
+        progress.poll(final=True)
+        print(f"the engine exited with {proc.returncode} before it came up: see {engine_log}",
+              file=sys.stderr, flush=True)
+        if args.detach:
+            return 1
     return proc.wait()
 
 

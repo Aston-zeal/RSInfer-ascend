@@ -707,3 +707,130 @@ def test_inplace_merge_immutability_corrupt_managed_upgrade_and_resolver_edges(
     assert _cli_run(["pkg", "remove", "kernels-sm100-fast", "-w", str(ws_rec), "--registry", str(reg_dir)]) == 1
     assert "--no-recommends" in capsys.readouterr().err
     assert _cli_run(["pkg", "remove", "kernels-sm100-fast", "-w", str(ws_rec), "--registry", str(reg_dir), "--no-recommends"]) == 0
+
+
+def test_verify_streaming_and_serve_startup_ux(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify Gate streaming callbacks, stale ``snapshots/.run`` cleanup, and readable startup logs."""
+    import io
+    import json
+
+    import deploy.rsinfer as rsinfer_cli
+    from deploy.pkg.verify import GateResult, verify_workspace
+
+    _isolate_env(tmp_path, monkeypatch)
+    reg_dir = _build_toy_registry(tmp_path)
+    ws = tmp_path / "ws-stream"
+    assert _cli_run(["pkg", "install", "toy-model", "-w", str(ws), "--registry", str(reg_dir), "--device", "cpu", "--no-probe-runtimes"]) == 0
+    capsys.readouterr()
+
+    # 1. verify_workspace invokes on_start / on_gate incrementally in gate order; --json stays pure JSON.
+    events: list[tuple[str, str]] = []
+    rep = verify_workspace(
+        ws,
+        repo_root=REPO,
+        on_start=lambda g: events.append(("start", g)),
+        on_gate=lambda r: events.append(("done", f"{r.gate}:{r.ok}")),
+    )
+    assert rep.ok
+    assert events == [
+        ("start", "gate0.layout"),
+        ("done", "gate0.layout:True"),
+        ("start", "gate1.check_tree"),
+        ("done", "gate1.check_tree:True"),
+    ]
+    assert _cli_run(["pkg", "verify", "-w", str(ws), "--json"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is True
+    assert [g["gate"] for g in payload["gates"]] == ["gate0.layout", "gate1.check_tree"]
+
+    # 2. Stale snapshots/.run cleanup removes old process dirs while keeping content-addressed snapshots.
+    run = tmp_path / "run-reuse"
+    stale_proc = run / rsinfer_cli.HOST / "snapshots" / ".run" / "frontend-0-0"
+    stale_proc.mkdir(parents=True)
+    (stale_proc / "log").write_text("old log\n", encoding="utf-8")
+    kept_snap = run / rsinfer_cli.HOST / "snapshots" / "sha256-deadbeef"
+    kept_snap.mkdir(parents=True)
+    (kept_snap / "marker").write_text("keep\n", encoding="utf-8")
+    rsinfer_cli._cleanup_stale_run_dirs(run)
+    assert not stale_proc.parent.exists()
+    assert (kept_snap / "marker").is_file()
+
+    # 3. core.plan and control diagnostics formatters produce concise human-readable summaries.
+    plan_json = json.dumps(
+        {
+            "platform": "cuda_graph",
+            "device": ["cuda", "sm_100", "cuda_graph"],
+            "states": {"kv.paged": {"k": "bf16"}, "gdn.slots": {"ssm": "f32"}},
+            "cuda_graph": {
+                "mode": "auto",
+                "buckets": [128, 64, 1],
+                "kept_bytes": 536870912,
+                "seconds": {"1": 0.4, "64": 1.2, "128": 2.0},
+                "reason": "",
+            },
+            "graph": {"layers.attn@1": {"decode": "flashinfer_decode"}},
+            "decode": {"layers.attn@1": {"decode": "flashinfer_decode"}},
+        }
+    )
+    formatted_plan = rsinfer_cli._format_core_plan_line(plan_json)
+    assert any("platform=cuda_graph (cuda, sm_100)" in ln for ln in formatted_plan)
+    assert any("captured 3 bucket(s) [1..128]" in ln and "0.50 GiB" in ln and "3.6s" in ln for ln in formatted_plan)
+    assert any("Backends (graph): attn(decode=flashinfer_decode)" in ln for ln in formatted_plan)
+
+    diag_dict = {
+        "status": "aborted",
+        "diagnostics": [
+            {
+                "component": "host-a",
+                "phase": "spawn",
+                "subject": "frontend-0",
+                "code": "agent.rpc_error",
+                "reason": "FileExistsError: frontend-0-0",
+                "hint": "clean stale .run dir",
+            }
+        ],
+    }
+    diag_lines = rsinfer_cli._format_control_diagnostics(diag_dict)
+    assert any("[agent.rpc_error] host-a/spawn (frontend-0): FileExistsError: frontend-0-0" in ln for ln in diag_lines)
+    assert any("hint: clean stale .run dir" in ln for ln in diag_lines)
+    assert rsinfer_cli._format_control_diagnostics(diag_dict["diagnostics"]) == diag_lines
+
+    # 4. _StartupProgress relays spawned processes, incremental logs, core.plan, and skips raw control JSON.
+    buf = io.StringIO()
+    engine_log = run / "engine.log"
+    engine_log.write_text("old run line\n", encoding="utf-8")
+    prog = rsinfer_cli._StartupProgress(
+        run,
+        engine_log,
+        engine_log_offset=engine_log.stat().st_size,
+        started=0.0,
+        stream=buf,
+        heartbeat_s=999.0,
+    )
+    worker_dir = run / rsinfer_cli.HOST / "snapshots" / ".run" / "worker-0-2"
+    worker_dir.mkdir(parents=True)
+    worker_log = worker_dir / "log"
+    worker_log.write_text("kernels.cuda: ready in 1.23 s\npartial-", encoding="utf-8")
+    prog.poll()
+    assert "Spawned worker-0" in buf.getvalue()
+    assert "[worker-0] kernels.cuda: ready in 1.23 s" in buf.getvalue()
+    assert "partial-" not in buf.getvalue()
+
+    with worker_log.open("a", encoding="utf-8") as fh:
+        fh.write(f"tail\ncore.plan: {plan_json}\n")
+    with engine_log.open("a", encoding="utf-8") as fh:
+        fh.write('{"control": "tcp://127.0.0.1:9999", "result": {"status": "committed"}}\n')
+        fh.write("WARNING: control plane notice\n")
+    prog.poll(final=True)
+    text = buf.getvalue()
+    assert "[worker-0] partial-tail" in text
+    assert "[worker-0] CUDA Graph: captured 3 bucket(s) [1..128]" in text
+    assert "[control] WARNING: control plane notice" in text
+    assert '{"control":' not in text
+    assert "old run line" not in text
+    assert isinstance(GateResult("g", True, "ok"), GateResult)
+
