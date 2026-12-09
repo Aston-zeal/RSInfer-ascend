@@ -5,7 +5,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Literal, Protocol
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol, runtime_checkable
 
 import msgspec
 
@@ -61,7 +62,8 @@ class PlanService(Protocol):
         ...
 
     def replay_idle(self) -> bool:
-        """Participate in this step's expert collectives on a rank with no requests, if a valid idle graph exists."""
+        """Participate in this step's multi-rank collectives on a rank with no requests, if a valid
+        idle graph exists."""
         ...
 
     def buckets(self, phase: Phase) -> list[int]:
@@ -87,43 +89,40 @@ class PlanService(Protocol):
 
     def verify(self, batch: PersistentBatch, view: BatchPlan, input_ids: Tensor,
                positions: Tensor) -> tuple[Tensor, Tensor]:
-        """The target model over each row's D tokens: logits and hidden states ``[rows * D, ...]``. The GDN
-        layers keep their states after each token in the intermediate buffers and change no row's state
-        but its conv window, which ``commit`` puts right."""
+        """The target model over each row's D tokens: logits and hidden states ``[rows * D, ...]``.
+        Recurrent state backends implementing ``CommitBackend`` keep intermediate states per step
+        until ``commit`` writes the accepted step's state."""
         ...
 
     def draft(self, batch: PersistentBatch, view: BatchPlan, input_ids: Tensor, positions: Tensor, hidden: Tensor,
               last_index: Tensor) -> tuple[Tensor, Tensor]:
-        """The draft model (``DraftModel.draft_forward``) after only the attention backend prepared ``view``."""
+        """The draft model (``DraftModel.draft_forward``) after its draft backends prepared ``view``."""
         ...
 
     def commit(self, steps: Tensor, track_steps: Tensor) -> None:
-        """After the last ``verify``: each lane's GDN state after its step ``steps[i]`` into its slot, after
-        ``track_steps[i]`` (``>= 0``) into its tracking slot (``GDNBackend.commit``)."""
+        """After the last ``verify``: commit each lane's recurrent state after ``steps[i]`` into its
+        running slot, and after ``track_steps[i]`` (``>= 0``) into its tracking slot."""
         ...
 
 
 class Backend(Protocol):
-    """An attention or GDN backend (``layers.attn@1``, ``layers.gdn@1``), split the way SGLang
-    splits it (stage2-contract.md §8). The backend prepares the step's metadata, runs the layer's
-    computation and updates its state kind; the worker orders the steps and the plan owns graphs.
+    """A layer execution backend managed by ``core.plan`` (stage2-contract.md §8). The backend
+    prepares step metadata, runs the layer's computation and updates its state kind; the worker
+    orders steps and the plan owns graphs.
 
-    ``prepare`` runs outside any graph, once per step and for that step's plan (``key``): SGLang's
-    ``init_forward_metadata`` for an eager plan, ``init_forward_metadata_replay_cuda_graph`` for a
-    graph bucket. It is not limited to the host: it may call a library's planning, enqueue copies
-    or update device tables, writing into the backend's own fixed buffers in the order of the
-    step stream (§8.4). It never appends the step's K/V, advances a GDN state or restores one; the
-    worker's state copies do the restoring. ``forward`` runs the layer eagerly or under capture,
-    with the metadata of the last ``prepare``. A mixed step runs as an extend, eagerly (§8.7).
+    ``prepare`` runs outside any graph, once per step and for that step's plan (``key``). It is not
+    limited to the host: it may call a library's planning, enqueue copies or update device tables,
+    writing into the backend's own fixed buffers in the order of the step stream (§8.4). It never
+    appends the step's K/V, advances a recurrent state or restores one; the worker's state copies
+    do the restoring. ``forward`` runs the layer eagerly or under capture, with the metadata of the
+    last ``prepare``. A mixed step runs as an extend, eagerly (§8.7).
 
     The fixed buffers are the graph's by-address dependencies (``binding``); the bucket and the
     selected solutions are by-value ones (§8.5, §9.3).
 
-    A backend may also have ``fetch(input_ids, positions)``: the plan calls it after ``prepare`` and
-    before the forward or the replay, outside any graph, with the step's inputs as the forward gets
-    them (a bucket's padded ones). It is for what a step needs from other ranks before it runs and
-    no graph can record (DS 1017's Engram rows, doc/specs/v1-ds1017.md stage 3); it writes into fixed
-    buffers as ``prepare`` does."""
+    A backend may optionally implement ``FetchBackend`` (``fetch(input_ids, positions)``) for
+    pre-step cross-rank transfers outside CUDA graph capture, or ``CommitBackend``
+    (``commit(steps, track_steps)``) for speculative verification state commits."""
 
     def release_graphs(self) -> None:
         """Drop the fixed buffers of the graph buckets (``binding`` moves on). The plan calls it once
@@ -146,42 +145,117 @@ class Backend(Protocol):
     def prepare(self, batch: PersistentBatch, plan: BatchPlan, key: PlanKey) -> None: ...
 
 
-class AttentionBackend(Backend, Protocol):
-    """``layers.attn@1``: full attention (SGLang's ``RadixAttention`` and its backend)."""
+@runtime_checkable
+class CommitBackend(Protocol):
+    """Optional backend capability for speculative post-accept recurrent state commit."""
 
-    def forward(self, layer: int, q: Tensor, k: Tensor, v: Tensor, num_heads: int, num_kv_heads: int,
-                head_dim: int, scaling: float) -> Tensor:
-        """``q`` ``[tokens, num_heads * head_dim]``, ``k`` and ``v`` ``[tokens, num_kv_heads * head_dim]``,
-        the step's tokens in row order. The model has already applied the Q/K RMSNorm and RoPE; the
-        backend writes this step's K/V at the slots the scheduler gave the rows (it allocates none)
-        and attends. Returns ``[tokens, num_heads * head_dim]``; an output gate, if the model has
-        one, is the model's."""
+    def commit(self, steps: Tensor, track_steps: Tensor) -> None:
+        """Commit each lane's state after step ``steps[i]`` into its slot and where
+        ``track_steps[i] >= 0`` after that step into its ``StateTrack`` slot."""
         ...
 
 
-class GDNBackend(Backend, Protocol):  # the verify step's commit is ``commit`` below
-    """``layers.gdn@1``: gated delta net (SGLang's ``RadixLinearAttention`` and ``GDNAttnBackend``)."""
+@runtime_checkable
+class FetchBackend(Protocol):
+    """Optional backend capability for pre-step non-capturable fetches (e.g. cross-rank tables)."""
+
+    def fetch(self, input_ids: Tensor, positions: Tensor) -> None: ...
+
+
+class SpecCapabilities(msgspec.Struct, frozen=True):
+    """Static capability flags declared by a ``SpecPlugin``."""
+
+    skip_standard_draft_graphs: bool = False
+    owns_draft_tokens: bool = False
+
+
+@dataclass(slots=True)
+class SpecDecodeContext:
+    """Coarse-grained decode-step context passed to ``SpecPlugin.step_decode``."""
+
+    batch: PersistentBatch
+    plan: BatchPlan
+    rows: list[int]
+    positions: list[int]
+    input_ids: Tensor
+    state_track: tuple[list[int], list[int], list[int]]
+
+
+@runtime_checkable
+class SpecPlugin(Protocol):
+    """Optional algorithm-specific speculative execution & CUDA-graph plugin exposed on ``model@1``.
+
+    Model packages with custom speculative decoding (e.g. parallel/block drafters or fused draft
+    CUDA graphs) expose ``model.spec_plugin`` implementing this protocol so ``core.plan`` and
+    ``executors.pytorch`` stay model- and algorithm-agnostic.
+    """
+
+    @property
+    def algorithm(self) -> str: ...
+
+    @property
+    def capabilities(self) -> SpecCapabilities: ...
+
+    def validate_spec_config(self, config: Any) -> int:
+        """Validate ``spec.*`` config and return ``draft_tokens`` (> 0 when active, else 0)."""
+        ...
+
+    def prepare_graphs(
+        self,
+        sizes: Sequence[int],
+        steps: int,
+        device: Any,
+        batch: PersistentBatch,
+        backends: Sequence[Backend],
+        verify_graphs: Mapping[int, Any],
+        catalog: Any,
+    ) -> None: ...
+
+    def capture_bucket(
+        self, size: int, batch: PersistentBatch, model: Any, stores: Sequence[Any], recorder: Any
+    ) -> None: ...
+
+    def graph_summary(self) -> Mapping[str, Any]: ...
+
+    def close_graphs(self) -> None: ...
+
+    def settle(self) -> None: ...
+
+    def prefill(
+        self,
+        plan: BatchPlan,
+        rows: list[int],
+        num_tokens: list[int],
+        positions: list[int],
+        input_ids: Tensor,
+        pos: Tensor,
+        last_index: Tensor,
+    ) -> tuple[Tensor, Tensor]: ...
+
+    def step_decode(self, ctx: SpecDecodeContext) -> tuple[Tensor, Tensor, Any]: ...
+
+
+# ------------------------------------------------------------------ deprecated 0.1.0 layer protocols
+# Kept for backward compatibility with 0.1.0 layer packages (e.g. layers-std). New layer packages
+# should define layer-specific forward signatures inside their own package and implement Backend /
+# CommitBackend from this module.
+
+
+class AttentionBackend(Backend, Protocol):
+    """Deprecated (0.1.0 compat): full attention layer backend signature."""
+
+    def forward(self, layer: int, q: Tensor, k: Tensor, v: Tensor, num_heads: int, num_kv_heads: int,
+                head_dim: int, scaling: float) -> Tensor: ...
+
+
+class GDNBackend(Backend, Protocol):
+    """Deprecated (0.1.0 compat): gated delta net layer backend signature."""
 
     def forward(self, layer: int, projected_qkvz: Tensor, projected_ba: Tensor, conv_weights: Tensor,
                 bias: Tensor | None, activation: str, A_log: Tensor, dt_bias: Tensor, num_k_heads: int,
-                num_v_heads: int, head_k_dim: int, head_v_dim: int) -> tuple[Tensor, Tensor]:
-        """``projected_qkvz`` ``[tokens, conv_dim + num_v_heads * head_v_dim]`` and ``projected_ba``
-        ``[tokens, 2 * num_v_heads]`` are the layer's two input projections as the GEMMs leave them:
-        ``[q | k | v | z]`` and the gate inputs ``[b | a]``. The backend runs everything of the GDN
-        in between, once each: taking the projections apart (in a kernel, or as views), the causal
-        conv of ``[q | k | v]`` and its activation, the per-head L2 norm of q and k (it may be fused
-        into the kernel), the gating of ``a`` and ``b`` into the decay and the update rate, the gated
-        delta rule, and both state updates, conv and recurrent. The weights come from the weight
-        store; the backend only reads them. Returns the core output ``[1, tokens, num_v_heads,
-        head_v_dim]`` and ``z`` ``[tokens, num_v_heads, head_v_dim]``, which may be a view of
-        ``projected_qkvz``; the gated RMSNorm with ``z`` and the output projection are the model's."""
-        ...
+                num_v_heads: int, head_k_dim: int, head_v_dim: int) -> tuple[Tensor, Tensor]: ...
 
-    def commit(self, steps: Tensor, track_steps: Tensor) -> None:
-        """After a verify step (``prepare`` of a decode plan with ``draft_tokens``; doc/specs/mtp.md):
-        every layer's state after lane ``i``'s step ``steps[i]`` into the lane's slot, and where
-        ``track_steps[i] >= 0`` the state after that step into its ``StateTrack`` slot. On the device."""
-        ...
+    def commit(self, steps: Tensor, track_steps: Tensor) -> None: ...
 
 
 class PersistentBatch(Protocol):

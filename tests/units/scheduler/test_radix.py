@@ -8,8 +8,9 @@ from array import array
 import pytest
 
 from core.contracts.state import StateDecl
-from core.state.alloc.radix import GDN, KV, SWA, RadixLedger, RadixTree
+from core.state.alloc.radix import RadixLedger, RadixTree
 
+KV, GDN, SWA = "kv.paged", "gdn.slots", "swa.slots"
 PAGE = 16
 DECLS = [StateDecl(KV, 0, {"k": ((PAGE, 1, 8), "bf16")}, "request", tokens_per_item=PAGE),
          StateDecl(GDN, 1, {"s": ((8, 8), "f32")}, "slot")]
@@ -149,11 +150,23 @@ def test_at_most_the_slots_over_five_requests_are_admitted() -> None:
 
 def test_a_bad_configuration_is_refused() -> None:
     with pytest.raises(ValueError, match="alloc.radix_cache = false"):
-        RadixLedger([DECLS[0]])
+        RadixLedger([])
+    with pytest.raises(ValueError, match="alloc.radix_cache = false"):
+        RadixLedger([DECLS[1]])
+    with pytest.raises(ValueError, match="alloc.radix_cache = false"):
+        RadixLedger([
+            DECLS[0],
+            StateDecl("kv.other", 0, {"k": ((PAGE, 1, 8), "bf16")}, "request", tokens_per_item=PAGE),
+        ])
+    with pytest.raises(ValueError, match="alloc.radix_cache = false"):
+        RadixLedger([
+            DECLS[0],
+            DECLS[1],
+            StateDecl(SWA, 2, {"ring": ((8, 8), "u8")}, "slot"),
+        ])
     with pytest.raises(ValueError, match="mamba_max_states_per_path"):
         RadixLedger(DECLS, max_states_per_path=0)
-    # As SGLang's (Antigravity, #59): a page of 96 would keep a state at 96, where the GDN
-    # kernels have none (the worker refuses it and the engine stops).
+    # A page of 96 would keep a state at 96, where a 64-aligned tracking kernel has none.
     with pytest.raises(ValueError, match="must divide the other"):
         RadixLedger(paged(96), track_interval=192)
     with pytest.raises(ValueError, match="mamba_track_interval = 200 must be a multiple"):
@@ -368,3 +381,113 @@ def test_incremental_waiting_matches_track_splits_extensions_and_evictions() -> 
         assert led.match(rid, prompt) == led.tree.match(led._limit(prompt)).prefix
     led.cancel(4, 4)
     assert led.check() == []
+
+
+def test_pure_paged_kv_prefix_cache_reuses_splits_evicts_flushes_and_restarts() -> None:
+    """Standard Transformer models declaring only a paged KV kind use RadixLedger directly."""
+    kv_only = [StateDecl("kv.custom", 0, {"k": ((PAGE, 1, 8), "bf16")}, "request", tokens_per_item=PAGE)]
+    led = RadixLedger(kv_only)
+    assert led.slot_kind is None and led.kv_kind == "kv.custom" and led.max_requests is None and led.align == PAGE
+    led.set_capacity({"kv.custom": 12})
+
+    # 81 tokens: 5 whole pages (80 tokens) cached while leaving replay_tokens=1 token to compute.
+    p_a = list(range(100, 181))
+    a_got = led.admit(1, p_a, 96, 1)
+    assert a_got is not None and a_got.prefix == 0 and set(a_got.items) == {"kv.custom"}
+    a_res = led.reserve(1, len(p_a), 1)
+    assert a_res is not None and not a_res.restore and not a_res.track and not a_res.snapshot
+    led.retire(1)
+    led.commit(1, p_a)
+    assert led.match(2, p_a) == 80 and led.check() == []
+
+    # Exact prefix reuse shares all 5 pages with no restore/track ops.
+    b_got = led.admit(2, p_a, 96, 2)
+    assert b_got is not None and b_got.prefix == 80
+    assert b_got.items["kv.custom"][:5] == led.items(1)["kv.custom"][:5]
+    b_res = led.reserve(2, 81, 2)
+    assert b_res is not None and not b_res.restore and not b_res.track
+    led.retire(2)
+
+    # Branching mid-edge at 48 tokens (3 pages) splits the cached edge and reuses 3 pages.
+    p_c = [*p_a[:48], *range(500, 533)]  # 81 tokens sharing 48
+    assert led.match(3, p_c) == 48
+    led.release(1, 1, p_a)
+    led.release(2, 2, [*p_a, 999])
+    c_got = led.admit(3, p_c, 96, 3)
+    assert c_got is not None and c_got.prefix == 48
+    c_res = led.reserve(3, len(p_c), 3)
+    assert c_res is not None and not c_res.restore and not c_res.track
+    led.retire(3)
+    led.commit(3, p_c)
+    assert led.match(4, p_a) == 80 and led.match(5, p_c) == 80 and led.check() == []
+
+    # Running request 3 locks its 5 pages (3 shared + 2 branch) + 1 own page = 6; p_a's 2 leaf pages evict.
+    p_d = list(range(900, 996))  # 96 tokens = 6 pages; total 12 pages -> evicts p_a's 2 unlocked leaf pages
+    d_got = led.admit(6, p_d, 96, 4)
+    assert d_got is not None and d_got.prefix == 0
+    assert led.match(7, p_a) == 48 and led.match(8, p_c) == 80 and led.check() == []
+
+    # Flush + restart on an un-run prefix-hit request falls back cleanly to position 0 on own pages.
+    led.cancel(6, 4)
+    led.release(3, 3, p_c)
+    e_got = led.admit(9, p_c, 96, 5)
+    assert e_got is not None and e_got.prefix == 80
+    led.flush()
+    assert led.restart(9)
+    assert led.holdings[9].position == 0 and led.holdings[9].anchor is led.tree.root
+    assert led.reserve(9, len(p_c), 5) is not None
+    led.retire(5)
+    led.release(9, 5, p_c)
+    assert not led.holdings and led.tree.held() == ([], []) and len(led.free["kv.custom"]) == 12
+    assert led.check() == []
+
+
+def test_declarative_custom_slot_kind_track_and_snapshot_modes() -> None:
+    """Arbitrary slot kind names configure checkpoint behavior via StateDecl metadata."""
+    # Declarative track mode with custom 32-token alignment and 4 slots/request.
+    ssm_decls = [
+        StateDecl(KV, 0, {"k": ((PAGE, 1, 8), "bf16")}, "request", tokens_per_item=PAGE),
+        StateDecl("ssm.slots", 1, {"s": ((8, 8), "f32")}, "slot",
+                  checkpoint_mode="track", checkpoint_align=32, slots_per_request=4),
+    ]
+    ssm_led = RadixLedger(ssm_decls, track_interval=32)
+    assert ssm_led.slot_kind == "ssm.slots" and ssm_led.grid == 32 and ssm_led.checkpoint_mode == "track"
+    ssm_led.set_capacity({KV: 32, "ssm.slots": 12})
+    assert ssm_led.max_requests == 3  # 12 // 4
+
+    prompt = list(range(200, 270))  # 70 tokens -> checkpoint at 64 (multiple of 32)
+    assert ssm_led.admit(1, prompt, 80, 1) is not None
+    r1 = ssm_led.reserve(1, len(prompt), 1)
+    assert r1 is not None and r1.track["ssm.slots"][1] == 64
+    ssm_led.retire(1)
+    ssm_led.commit(1, prompt)
+    assert ssm_led.match(2, prompt) == 64 and ssm_led.check() == []
+
+    # Declarative snapshot mode on an arbitrary non-SWA slot kind name (minimum 3 slots/request).
+    ring_decls = [
+        StateDecl(KV, 0, {"k": ((PAGE, 1, 8), "bf16")}, "request", tokens_per_item=PAGE),
+        StateDecl("ring.slots", 1, {"r": ((8, 8), "u8")}, "slot",
+                  checkpoint_mode="snapshot", slots_per_request=3),
+    ]
+    ring_led = RadixLedger(ring_decls)
+    assert ring_led.slot_kind == "ring.slots" and ring_led.checkpoint_mode == "snapshot" and ring_led.grid == PAGE
+    ring_led.set_capacity({KV: 32, "ring.slots": 12})
+    assert ring_led.max_requests == 4  # 12 // 3
+    p2 = list(range(300, 337))
+    assert ring_led.admit(1, p2, 48, 1) is not None
+    r_snap = ring_led.reserve(1, 16, 1)
+    assert r_snap is not None and len(r_snap.snapshot) == 1 and r_snap.snapshot[0][0] == "ring.slots"
+    ring_led.retire(1)
+    r_mid = ring_led.reserve(1, len(p2), 2)
+    assert r_mid is not None and r_mid.track["ring.slots"][1] == 32
+    ring_led.retire(2)
+    ring_led.commit(1, p2)
+    assert ring_led.match(2, p2) == 32 and ring_led.check() == []
+
+    # slots_per_request < 3 (1 running + 2 tracking) is refused.
+    with pytest.raises(ValueError, match="slots_per_request"):
+        RadixLedger([
+            StateDecl(KV, 0, {"k": ((PAGE, 1, 8), "bf16")}, "request", tokens_per_item=PAGE),
+            StateDecl("ring.slots", 1, {"r": ((8, 8), "u8")}, "slot",
+                      checkpoint_mode="snapshot", slots_per_request=2),
+        ])

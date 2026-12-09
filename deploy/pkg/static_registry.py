@@ -27,7 +27,7 @@ from typing import Any
 
 from .manifest import discover_variants
 from .registry import _detect_git_provenance, pack_package
-from .registry_server import make_variant_key, safe_json_for_script, serialize_manifest
+from .registry_server import make_variant_key, safe_json_for_script, sample_install_target, serialize_manifest
 from .versioning import version_sort_key
 
 
@@ -47,6 +47,7 @@ def _render_static_ui(index: dict[str, list[dict[str, Any]]], *, base_url: str, 
     payload = safe_json_for_script({"base_url": display_base, "packages": index})
     safe_base = html.escape(display_base)
     safe_title = html.escape(title)
+    sample_pkg = html.escape(sample_install_target(index))
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -84,7 +85,7 @@ def _render_static_ui(index: dict[str, list[dict[str, Any]]], *, base_url: str, 
     <h1>{safe_title}</h1>
     <div class="stats">{pkgs_count} package(s) &middot; {rels_count} release(s) &middot; static index <code>v1/index.json</code></div>
   </div>
-  <div class="cmd">RSINFER_REGISTRY={safe_base} rsinfer pkg install qwen38 -w ./ws</div>
+  <div class="cmd">RSINFER_REGISTRY={safe_base} rsinfer pkg install {sample_pkg} -w ./ws</div>
 </header>
 <div class="toolbar">
   <input id="q" type="search" placeholder="Filter by package name, tag, model, capability, or description..." />

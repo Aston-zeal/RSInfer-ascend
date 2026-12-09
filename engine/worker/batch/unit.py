@@ -2,21 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """``worker.batch``: the persistent batch (``worker.batch@1``, stage2-contract.md §4.3).
 
-Its tables are SGLang's ``HybridReqToTokenPool`` (srt/mem_cache/memory_pool.py, e838360;
-LICENSE.sglang): ``req_to_token`` ``[rows + 1, max_context_len]`` int32 token slots, with a padding
-row at index 0, and per slot kind the row -> item mapping (``req_index_to_mamba_index_mapping``).
-Row ``r`` of the scheduler's records is index ``r + 1`` (SGLang's ``req_pool_idx``), and item ``i``
-page or slot ``i + 1`` (the ones SGLang's allocators hand out; 0 is padding). The rows
-themselves and their sampling parameters are what the scheduler sent (``RowDelta``); the tokens
-sampled last, which ``from_previous`` names, are kept on the device.
+Its tables follow a hybrid req-to-token pool layout (adapted from SGLang's ``HybridReqToTokenPool``,
+srt/mem_cache/memory_pool.py, e838360; LICENSE.sglang): ``req_to_token``
+``[rows + 1, max_context_len]`` int32 token slots, with a padding row at index 0, and per slot kind
+a ``slots.<kind>`` row -> item mapping. Row ``r`` of the scheduler's records is index ``r + 1``,
+and item ``i`` is page or slot ``i + 1`` (0 is padding). The rows themselves and their sampling
+parameters are what the scheduler sent (``RowDelta``); the tokens sampled last, which
+``from_previous`` names, are kept on the device.
 """
 
 from __future__ import annotations
 
-from array import array
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from importlib.util import find_spec
 from typing import Any
 
 import torch
@@ -24,7 +22,9 @@ import torch
 from core.contracts.records import BatchPlan, RowDelta, StateAssign, StateOps
 from core.contracts.sampling import SamplingParams
 
-PAGED_KIND = "kv.paged"
+DEFAULT_PAGED_KIND = "kv.paged"
+"""Default kind whose items are pages of ``page_size`` token slots; additional paged kinds can be
+registered via ``PersistentBatch.register_paged``. Every non-paged kind is one item per row."""
 
 
 def on_device(values: torch.Tensor, device: torch.device) -> torch.Tensor:
@@ -34,7 +34,6 @@ def on_device(values: torch.Tensor, device: torch.device) -> torch.Tensor:
     if device.type != "cuda":
         return values.to(device)
     return values.pin_memory().to(device, non_blocking=True)
-"""The kind whose items are pages of ``page_size`` token slots; every other kind is one item per row."""
 
 
 @dataclass
@@ -83,13 +82,17 @@ class PersistentBatch:
         default_factory=dict[str, tuple[list[int], list[int], list[int]]])
     """The step's ``StateOps.track`` per kind: rows, destination items, positions."""
     _page_cols: tuple[torch.device, torch.Tensor] | None = None
-    _expand_pages_on_device: bool = False
+    paged_kinds: set[str] = field(default_factory=lambda: {DEFAULT_PAGED_KIND})
+    """State kinds backed by ``req_to_token`` pages (request-lifetime kinds)."""
 
     def __post_init__(self) -> None:
         # +1 padding row at index 0: padded batches read and write there harmlessly.
         self._alloc("req_to_token", (self.max_rows + 1, self.max_pages * self.page_size), "i32")
         self._alloc("last_token", (self.max_rows + 1,), "i64")
-        self._expand_pages_on_device = self.tensors["req_to_token"].is_cuda and find_spec("triton") is not None
+
+    def register_paged(self, kind: str) -> None:
+        """Mark ``kind`` as a paged state kind stored in ``req_to_token``."""
+        self.paged_kinds.add(kind)
 
     @property
     def max_pages(self) -> int:
@@ -162,29 +165,38 @@ class PersistentBatch:
     def _within_limits(self, delta: RowDelta, state: StateOps) -> None:
         """What ``apply`` cannot do, found before it changes anything: a row outside the batch,
         items for a row it does not have, more pages than one row holds."""
-        pages = {} if delta.full else {r: len(row.ids.get(PAGED_KIND, [])) for r, row in self.rows.items()}
+        active: set[int] = set() if delta.full else set(self.rows)
+        pages: dict[tuple[int, str], int] = (
+            {} if delta.full else {(r, k): len(ids) for r, row in self.rows.items()
+                                   for k, ids in row.ids.items() if k in self.paged_kinds}
+        )
         for r in (int(x) for x in delta.removed.values()):
-            pages.pop(r, None)
+            active.discard(r)
+            for k in self.paged_kinds:
+                pages.pop((r, k), None)
         for a in delta.added:
             if not 0 <= a.row < self.max_rows:
                 raise ValueError(f"row {a.row} is outside the batch of {self.max_rows} rows")
-            pages[a.row] = 0
+            active.add(a.row)
+            for k in self.paged_kinds:
+                pages[(a.row, k)] = 0
         for assign in state.assign:
             offsets = [int(x) for x in assign.offsets.values()]
             for i, r in enumerate(int(x) for x in assign.rows.values()):
-                if r not in pages:
+                if r not in active:
                     raise ValueError(f"row {r} is given {assign.kind} items but is not in the batch")
-                if assign.kind == PAGED_KIND:
-                    pages[r] += offsets[i + 1] - offsets[i]
-                    if pages[r] > self.max_pages:
-                        raise ValueError(f"row {r} would hold {pages[r]} pages of {self.page_size} tokens, more than "
+                if assign.kind in self.paged_kinds:
+                    cur = pages.get((r, assign.kind), 0) + (offsets[i + 1] - offsets[i])
+                    pages[(r, assign.kind)] = cur
+                    if cur > self.max_pages:
+                        raise ValueError(f"row {r} would hold {cur} pages of {self.page_size} tokens, more than "
                                          f"{self.max_context_len} tokens")
 
     def prepare(self, kinds: Sequence[str]) -> None:
         """Allocate slot tables before capture; never replace an existing table."""
         for kind in kinds:
             name = f"slots.{kind}"
-            if kind != PAGED_KIND and name not in self.tensors:
+            if kind not in self.paged_kinds and name not in self.tensors:
                 self._alloc(name, (self.max_rows + 1,), "i32")
                 self.generation += 1
 
@@ -195,40 +207,23 @@ class PersistentBatch:
         return cur[1]
 
     def _assign_batch(self, assign: StateAssign) -> None:
-        if (self._expand_pages_on_device and assign.kind == PAGED_KIND
-                and assign.ids.dtype == "i32" and len(assign.ids) >= 64):
-            from kernels.page_assignment import assign_pages
-
-            ids_mv = memoryview(assign.ids.data).cast("i")
-            offsets_v = assign.offsets.values()
-            packet = array("i")
-            longest = 0
-            for i, row in enumerate(assign.rows.values()):
-                begin, end = int(offsets_v[i]), int(offsets_v[i + 1])
-                if begin != end:
-                    held = self.rows[int(row)].ids.setdefault(PAGED_KIND, [])
-                    packet.extend((int(row) + 1, len(held), begin, end - begin))
-                    held.extend(ids_mv[begin:end])
-                    longest = max(longest, end - begin)
-            if longest:
-                nrows = len(packet) // 4
-                packet.frombytes(assign.ids.data)
-                table = self.tensors["req_to_token"]
-                packed = on_device(torch.frombuffer(packet, dtype=torch.int32), table.device)
-                assign_pages(table, packed, nrows, longest, self.page_size)
-            return
         r_list = [int(x) for x in assign.rows.values()]
         if not r_list:
             return
         offsets = [int(x) for x in assign.offsets.values()]
         ids = [int(x) for x in assign.ids.values()]
-        if assign.kind == PAGED_KIND:
+        if assign.kind in self.paged_kinds:
             spans: list[tuple[int, int, int]] = []
             cu = 0
+            contiguous = offsets[0] == 0
+            prev_end = 0
             for i, r in enumerate(r_list):
                 a, b = offsets[i], offsets[i + 1]
+                if a != prev_end or b < a:
+                    contiguous = False
+                prev_end = b
                 cnt = b - a
-                held = self.rows[r].ids.setdefault(PAGED_KIND, [])
+                held = self.rows[r].ids.setdefault(assign.kind, [])
                 if cnt > 0:
                     spans.append(((r + 1) * self.max_pages + len(held), cnt, cu))
                     cu += cnt
@@ -237,7 +232,11 @@ class PersistentBatch:
                 return
             r2t = self.tensors["req_to_token"]
             device = r2t.device
-            pages_host = torch.frombuffer(bytearray(assign.ids.data), dtype=torch.int32)[:cu]
+            if assign.ids.dtype == "i32" and contiguous:
+                pages_host = torch.frombuffer(bytearray(assign.ids.data), dtype=torch.int32)[:cu]
+            else:
+                flat_pages = [x for i in range(len(r_list)) for x in ids[offsets[i]:offsets[i + 1]]]
+                pages_host = torch.tensor(flat_pages, dtype=torch.int32)
             pages_dev = on_device(pages_host, device) + 1
             meta = on_device(torch.tensor(spans, dtype=torch.int64), device)
             seq = torch.repeat_interleave(torch.arange(len(spans), device=device), meta[:, 1], output_size=cu)

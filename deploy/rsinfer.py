@@ -56,8 +56,29 @@ if TYPE_CHECKING:
 
 HOST = "host-a"
 SCHED = {"host": HOST, "role": "sched", "index": 0}
-SPEC_ALGORITHMS = {"EAGLE": "eagle", "NEXTN": "eagle"}
-"""SGLang's --speculative-algorithm values the engine takes: the MTP layer drafts (SGLang runs NEXTN as EAGLE)."""
+SPEC_ALGORITHM_ALIASES = {"NEXTN": "eagle"}
+"""Compatibility aliases for ``--speculative-algorithm`` (e.g. NEXTN maps to built-in eagle)."""
+
+
+def normalize_spec_algorithm(raw: str | None) -> str:
+    """Normalize a ``--speculative-algorithm`` CLI value without restricting custom plugins."""
+    if not raw:
+        return ""
+    cleaned = raw.strip()
+    return SPEC_ALGORITHM_ALIASES.get(cleaned.upper(), cleaned.lower())
+
+
+def declared_config_keys(source: Path, unit_ids: list[UnitId]) -> set[str]:
+    """Return all config keys declared by ``unit_ids`` in ``source/engine``."""
+    from core.sourcetree import read_tree
+
+    tree = read_tree(source.resolve() / "engine")
+    keys: set[str] = set()
+    for uid in unit_ids:
+        src = tree.units.get(uid)
+        if src is not None:
+            keys.update(src.manifest.config)
+    return keys
 WORKER = {"host": HOST, "role": "worker", "index": 0}
 DEFAULT_RUN = Path("run/rsinfer")
 ENGINE_FILE = "engine.json"
@@ -126,8 +147,11 @@ def _ensure_source_workspace(
     if read_lockfile(src) is not None or (src != REPO and (src / "engine").is_dir()):
         return src
 
-    profile = probe_environment(device=device)
     reg = discover_packages(default_registry_roots(REPO))
+    profile = probe_environment(
+        device=device,
+        extra_runtimes_to_probe=sorted({rt for p in reg.values() for rt in p.compat.python_packages}),
+    )
     res = resolve_packages(requested_packages, reg, profile, include_recommends=True)
     if not res.ok:
         raise SystemExit(
@@ -328,8 +352,14 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
     source = _ensure_source_workspace(args, requested_packages=requested_pkgs, run=run, device=args.device)
     args.source = source
     _add_package_units_to_sys_path(source)
-    args.page_size = args.page_size or recipe.PAGE_SIZE
+    args.page_size = args.page_size or getattr(recipe, "PAGE_SIZE", 16)
     workers = worker_units(source, recipe)
+    declared_worker_keys = declared_config_keys(source, workers)
+    kv_dtype_cfg: dict[str, Any] = {}
+    if args.kv_dtype is not None:
+        kv_dtype_cfg["state.kv.dtype"] = args.kv_dtype
+    elif "state.kv.dtype" in declared_worker_keys:
+        kv_dtype_cfg["state.kv.dtype"] = "auto"
     has_host_cache = any(str(u) == "state.host_cache" for u in workers)
     if args.hicache_size > 0 and not has_host_cache:
         raise SystemExit(
@@ -374,13 +404,13 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
         "alloc.radix_cache": not args.disable_radix_cache,
         # the prefix cache's host and shared tiers
         **hicache_cfg,
-        # speculation (doc/specs/mtp.md), SGLang's flags
-        "spec.algorithm": SPEC_ALGORITHMS[args.speculative_algorithm.upper()] if args.speculative_algorithm else "",
+        # speculation (built-in eagle chain or model-provided SpecPlugin)
+        "spec.algorithm": normalize_spec_algorithm(args.speculative_algorithm),
         "spec.num_steps": args.speculative_num_steps, "spec.eagle_topk": args.speculative_eagle_topk,
         "spec.num_draft_tokens": args.speculative_num_draft_tokens,
         # worker
         "worker.scheduler": SCHED, "weights.path": weights,
-        "state.kv.page_size": args.page_size, "state.kv.dtype": args.kv_dtype,
+        "state.kv.page_size": args.page_size, **kv_dtype_cfg,
         "batch.max_rows": args.max_rows, "batch.max_context_len": args.max_context,
         # Workers on one card (--ranks) share its part between them.
         "holder.mem_fraction": args.mem_fraction / max(args.rank_gpus.count(gpu) for gpu in args.rank_gpus),
@@ -1057,22 +1087,23 @@ def _serve_options(s: argparse.ArgumentParser, *, workspace: Path | None = None)
     d.add_argument("--gpu", type=int, help="the worker's CUDA device, by physical index (default: the first of "
                    "CUDA_VISIBLE_DEVICES, else 0)")
     d.add_argument("--gpus", help="several workers, one on each of these CUDA devices (physical indices separated by "
-                   "commas): each serves requests of its own (data parallel), and a model family that splits its "
-                   "weights over them does (DS 1017: its experts and Engram tables)")
+                   "commas): each serves requests of its own (data parallel), and model families that shard weights "
+                   "across ranks do so per their recipe")
     d.add_argument("--ranks", type=int, default=1, help="that many workers on one device (--gpu, or the CPU): for "
                    "trying several ranks where there is one card")
     d.add_argument("--mem-fraction", type=float, default=0.85, help="device share of weights and states "
                    "(holder.mem_fraction; SGLang's --mem-fraction-static)")
     d.add_argument("--page-size", type=int, default=0,
-                   help="tokens a KV page (default: the model family's, 16 for Qwen, 128 for DS 1017)")
-    d.add_argument("--kv-dtype", default="auto", help="state.kv.dtype (SGLang's --kv-cache-dtype)")
-    d.add_argument("--max-slots", type=int, default=0, help="GDN slots (0: by holder.state_ratio)")
+                   help="tokens per paged KV item (default: the model recipe's PAGE_SIZE, else 16)")
+    d.add_argument("--kv-dtype", default=None,
+                   help="state.kv.dtype when supported by the workspace's KV store (default: auto if declared)")
+    d.add_argument("--max-slots", type=int, default=0, help="explicit slot pool size (0: by holder.state_ratio)")
     d.add_argument("--cpu-bytes", type=int, default=1 << 30, help="state memory on a CPU device")
     d.add_argument("--cuda-graph", choices=("auto", "off", "required"), default="off",
                    help="decode graphs (plan.cuda_graph); auto and required run the worker on cuda_graph")
     d.add_argument("--graph-buckets", type=int, nargs="*", default=[],
-                   help="rows of each decode graph (default: SGLang's sizes up to min(--max-rows, 64); powers of "
-                        "two up to 8 while the captured attention is the fixed-extent one)")
+                   help="rows of each decode graph (default: bucket schedule up to min(--max-rows, 64); powers of "
+                        "two up to 8 for fixed-extent capture kernels)")
     d.add_argument("--graph-memory-bytes", type=int, default=1 << 30, help="device memory the graphs may keep")
     sched = s.add_argument_group("scheduling")
     sched.add_argument("--max-rows", type=int, default=64, help="running requests at most")
@@ -1087,9 +1118,9 @@ def _serve_options(s: argparse.ArgumentParser, *, workspace: Path | None = None)
     tiers.add_argument("--hicache-storage-backend", choices=["mooncake"],
                        help="the shared tier below host memory (hicache.storage)")
     tiers.add_argument("--hicache-mooncake-master", default="", help="host:port of mooncake_master")
-    spec = s.add_argument_group("speculative decoding (doc/specs/mtp.md; SGLang's flags)")
-    spec.add_argument("--speculative-algorithm", choices=sorted(SPEC_ALGORITHMS) + sorted(a.lower() for a in SPEC_ALGORITHMS),
-                      help="the model's MTP layer drafts (spec.algorithm); off without it")
+    spec = s.add_argument_group("speculative decoding")
+    spec.add_argument("--speculative-algorithm", default="",
+                      help="speculative decoding algorithm (spec.algorithm, e.g. eagle/nextn or a model-specific plugin); off without it")
     spec.add_argument("--speculative-num-steps", type=int, default=3)
     spec.add_argument("--speculative-eagle-topk", type=int, default=1, help="only 1, a chain")
     spec.add_argument("--speculative-num-draft-tokens", type=int, default=4)

@@ -4,18 +4,15 @@
 See ../LICENSE.mini-sglang. The upstream chat-template -> encode flow is retained;
 our wire carries integer columns, so tokenization does not construct torch tensors.
 
-The stop tokens are SGLang's (``ModelConfig._get_hf_eos_token_id``, srt/configs/model_config.py;
-Apache-2.0, LICENSE.sglang): the ``eos_token_id`` of the HF config and of its generation config,
-each an int or a list, with the tokenizer's own (2026-11-09). A Qwen3.8 checkpoint stops chat on
-the tokenizer's ``<|im_end|>`` and plain completions on the generation config's ``<|endoftext|>``.
-The configs are the model's, read from ``frontend.model_path`` as SGLang reads them from the model
-path; empty: the tokenizer directory, for a checkpoint that holds both (2026-11-09, #37 review).
+The stop tokens follow SGLang's ``ModelConfig._get_hf_eos_token_id`` (srt/configs/model_config.py;
+Apache-2.0, LICENSE.sglang): the ``eos_token_id`` of ``config.json`` and ``generation_config.json``
+(each an int or list), unioned with the tokenizer's own EOS token. The config files are read from
+``frontend.model_path`` when set, or ``frontend.tokenizer_path`` otherwise.
 
-DS 1017 (2026-11-15): its checkpoint keeps the chat template in ``chat_template.jinja`` beside the
-tokenizer (read here where the tokenizer loaded none), the template's own arguments come from
-``frontend.chat_template_kwargs`` (``{"thinking_mode": "chat"}`` answers without the reasoning
-part), and a plain prompt starts with the BOS token as DeepInfer makes it (``frontend.add_bos``;
-its ``hugging_face/tokenizer.py`` sets ``add_bos_token``): the chat template writes its own.
+If the tokenizer has no embedded ``chat_template``, a sibling ``chat_template.jinja`` file is
+loaded when present; template keyword arguments are forwarded from
+``frontend.chat_template_kwargs``, and ``frontend.add_bos`` prepends the tokenizer's BOS token
+when the tokenizer does not add one automatically.
 """
 
 from __future__ import annotations

@@ -1,34 +1,11 @@
 # Copyright 2023-2026 SGLang Team
 # SPDX-License-Identifier: Apache-2.0
-"""Hybrid KV + slot prefix caching. For GDN, SGLang's radix cache with the mamba
+"""Prefix caching ledger over one paged state kind and zero or one per-request slot kind.
+
+Supports both pure paged KV models (no slot state) and hybrid paged + slot architectures
+(recurrent/linear-attention or sliding-window slots, configured via ``StateDecl.checkpoint_mode``
+and ``StateDecl.checkpoint_align``). Adapted from SGLang's unified radix cache with the
 ``extra_buffer`` strategy (e838360, LICENSE.sglang; doc/specs/prefix-cache.md).
-
-From SGLang, the device part only (no HiCache, SWA, sessions, PD, DCP, PP, int8 or host-only
-checkpoints, lazy buffers):
-
-- ``RadixTree``: ``UnifiedTreeCore`` with its Full and Mamba components
-  (mem_cache/unified_cache/unified_tree_core.py, components/full.py, components/mamba.py). Keys are
-  token pages; a node holds the KV pages of its segment and, maybe, the GDN state at its end. A
-  match is as deep as the deepest node with a state (``create_match_validator``); the KV beyond it
-  gives the branching point (``finalize_match_result_in_tree_core``). Full locks the path, Mamba
-  the node (``acquire_component_lock``). Eviction is least recently used, KV by leaves, states also
-  from inside the tree (``_evict_device_next_node``), with ``mamba_max_states_per_path``.
-- ``RadixLedger``: what ``Req.kv`` and the request's storage do (managers/schedule_batch.py,
-  mem_cache/kv/state_storage.py, mem_cache/common.py, mem_cache/unified_radix_cache.py): a running
-  slot and two ping-pong tracking slots per request; where a step tracks its state
-  (``_mamba_radix_cache_v2_req_prepare_for_extend``, ``prepare_for_decode``); the tracked state
-  donated to the tree when a chunk's result is back (``checkpoint_into_tree``,
-  ``prepare_for_caching_req``) and at the end (``_select_finished_checkpoint``); a hit restores the
-  cached state into the running slot before the first step (``mamba_cow_src_index``).
-
-For DS 1017, a checkpoint is the whole sliding-window slot at the end of a step, as in
-DeepInfer's fork_seq. Its compressed KV pages stay shared, while a child gets a private slot.
-
-Ours: the ids of ``ledger@1`` instead of tensors; positions move when a step retires, so a step
-that did not run (``Resync``) is undone. Two tracking slots always: ``sched.overlap`` is a live key,
-SGLang decides at start. A request keeps its own pages where the tree already had the tokens, and
-frees them at its end: the worker's tables are only appended to (SGLang writes the tree's pages
-into the request's row instead).
 """
 
 from __future__ import annotations
@@ -40,6 +17,8 @@ import sys
 from array import array
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Literal
 
 from core.contracts.ledger import Admitted, Reserved
 from core.contracts.state import StateDecl
@@ -47,28 +26,33 @@ from core.contracts.state import StateDecl
 from .pool import Free
 
 TOKEN_BYTES = 8  # ledger token IDs are wire-format signed int64
-KV, GDN, SWA = "kv.paged", "gdn.slots", "swa.slots"
-FLA_CHUNK = 64
-"""The GDN kernels' chunk (``mamba_chunk_size``): a state inside a step's input is there only at its
-multiples (the chunk kernel's ``h``)."""
+DEFAULT_KV_KIND = "kv.paged"
 STATES_PER_REQUEST = 3
-"""``MAMBA_CACHE_SIZE_MAX_RUNNING_REQUESTS_RATIO`` (kv_cache_configurator.py)."""
+"""Default slot budget multiplier (running + cached states per concurrent request)."""
 TRACKING_SLOTS = 2
-"""``get_mamba_tracking_slots`` with the overlap schedule."""
+"""Ping-pong tracking slots per request for one step of overlap."""
+
+# Backward-compatibility defaults for 0.1.0 model packages whose StateDecl omits
+# ``checkpoint_mode`` / ``checkpoint_align``. New models should set them explicitly.
+_LEGACY_SLOT_DEFAULTS: Mapping[str, tuple[Literal["track", "snapshot"], int]] = MappingProxyType({
+    "gdn.slots": ("track", 64),
+    "swa.slots": ("snapshot", 0),
+})
 
 
 class Node:
-    __slots__ = ("key", "pages", "state", "children", "parent", "kv_lock", "state_lock", "access", "depth")
+    __slots__ = ("key", "pages", "state", "children", "parent", "kv_lock", "state_lock", "access", "depth", "alive")
 
     def __init__(self, key: bytes, pages: list[int], parent: Node | None, depth: int) -> None:
         self.key, self.pages, self.parent, self.depth = key, pages, parent, depth
         self.state: int | None = None
         self.children: dict[bytes, Node] = {}
         self.kv_lock = 0
-        """Requests anchored here or below (Full's lock on the path)."""
+        """Requests anchored here or below (paged lock on the path)."""
         self.state_lock = 0
-        """Requests anchored here (Mamba's lock on the node)."""
+        """Requests anchored here (slot state lock on the node)."""
         self.access = 0
+        self.alive = True
 
     def __lt__(self, other: Node) -> bool:
         return self.access < other.access
@@ -95,8 +79,9 @@ class Inserted:
 
 
 class RadixTree:
-    def __init__(self, page: int, max_states_per_path: int = -1) -> None:
+    def __init__(self, page: int, max_states_per_path: int = -1, *, require_state: bool = True) -> None:
         self.page, self.max_states_per_path = page, max_states_per_path
+        self.require_state = require_state
         self.page_bytes = page * TOKEN_BYTES
         self.root = Node(b"", [], None, 0)
         self.root.kv_lock = 1  # never evicted
@@ -106,7 +91,7 @@ class RadixTree:
         self.insert_version = 0
         """Bumped whenever a node or state enters the tree."""
         self.freed_states: list[int] = []
-        """States ``mamba_max_states_per_path`` took off a path, for the ledger to free."""
+        """States evicted by ``max_states_per_path`` on a path, for the ledger to free."""
 
     # ---------------------------------------------------------------- reading
 
@@ -138,8 +123,9 @@ class RadixTree:
         return lo * self.page
 
     def match(self, tokens: Sequence[int], *, start: Node | None = None) -> Match:
-        """The deepest stated node within ``tokens`` (whole pages), and how far the KV goes."""
-        if start is not None and start is not self.root and start.state is not None and start.depth <= len(tokens):
+        """The deepest reusable node within ``tokens`` (whole pages), and how far the KV goes."""
+        if (start is not None and start is not self.root and start.alive
+                and (not self.require_state or start.state is not None) and start.depth <= len(tokens)):
             node, base, best = start, start.depth, start
         else:
             node, base, best = self.root, 0, self.root
@@ -158,9 +144,24 @@ class RadixTree:
             if shared * TOKEN_BYTES < len(child.key):
                 break
             node, rel = child, rel + shared
-            if node.state is not None:
+            if not self.require_state or node.state is not None:
                 best = node
         return Match(best, max(kv, best.depth))
+
+    def split_at(self, parent: Node, tokens: Sequence[int], target_depth: int) -> Node:
+        """For pure-KV reuse: split a child edge under ``parent`` so an exact node exists at ``target_depth``."""
+        assert target_depth > parent.depth and target_depth % self.page == 0
+        packed = self._packed(tokens[parent.depth:target_depth])
+        child = parent.children.get(self._child_key(packed, 0))
+        if child is None:
+            return parent
+        need = target_depth - parent.depth
+        shared = self._shared(child.key, packed, 0)
+        if shared < need:
+            return parent
+        if need * TOKEN_BYTES == len(child.key):
+            return child
+        return self._split(child, need)
 
     def path(self, node: Node) -> list[Node]:
         out: list[Node] = []
@@ -183,13 +184,14 @@ class RadixTree:
     def lock(self, node: Node) -> None:
         for n in self.path(node):
             n.kv_lock += 1
-        node.state_lock += node is not self.root
+        if self.require_state:
+            node.state_lock += node is not self.root
 
     def unlock(self, node: Node) -> None:
         for n in self.path(node):
             assert n.kv_lock > 0, "unlocking a node not locked"
             n.kv_lock -= 1
-        if node is not self.root:
+        if self.require_state and node is not self.root:
             assert node.state_lock > 0
             node.state_lock -= 1
 
@@ -210,8 +212,9 @@ class RadixTree:
         self.version += 1
         return top
 
-    def insert(self, tokens: Sequence[int], pages: Sequence[int], state: int, *, anchor: Node | None = None) -> Inserted:
-        """``insert`` of ``tokens`` (whole pages) with the request's ``pages``, and ``state`` at the
+    def insert(self, tokens: Sequence[int], pages: Sequence[int], state: int | None = None, *,
+               anchor: Node | None = None) -> Inserted:
+        """``insert`` of ``tokens`` (whole pages) with the request's ``pages``, and optional ``state`` at the
         end (``commit_insert_component_data``)."""
         assert len(tokens) % self.page == 0 and len(pages) == len(tokens) // self.page and tokens
         node = self.root if anchor is None else anchor
@@ -224,16 +227,19 @@ class RadixTree:
         now = next(self.clock)
         for ancestor in self.path(node):
             ancestor.access = now
+        created = False
         while rel < rel_len:
             child = node.children.get(self._child_key(packed, rel))
             if child is None:
                 child = Node(bytes(packed[rel * TOKEN_BYTES:]), list(tail_pages[rel // self.page:]), node, len(tokens))
                 node.children[child.key[:self.page_bytes]] = child
+                created = True
                 rel = rel_len
             else:
                 shared = self._shared(child.key, packed, rel)
                 if shared * TOKEN_BYTES < len(child.key):
                     child = self._split(child, shared)
+                    created = True
                 offset = rel // self.page
                 incoming = tail_pages[offset:offset + len(child.pages)]
                 if child.pages != incoming:
@@ -242,10 +248,13 @@ class RadixTree:
                 rel += shared
             child.access = now
             node = child
-        existed = node.state is not None
-        if not existed:
-            node.state = state
-            self._cap_states(node)
+        if state is None:
+            existed = not created
+        else:
+            existed = node.state is not None
+            if not existed:
+                node.state = state
+                self._cap_states(node)
         self.version += 1
         self.insert_version += 1
         return Inserted(node, dups, existed)
@@ -278,6 +287,7 @@ class RadixTree:
         if n.state is not None:
             states.append(n.state)
             n.state = None
+        n.alive = False
         assert n.parent is not None
         del n.parent.children[n.key[:self.page_bytes]]
         self.version += 1
@@ -335,7 +345,7 @@ class Holding:
     pages: list[int]
     own: set[int]
     """Pages it gives back at its end: those the tree does not hold."""
-    run: int
+    run: int | None
     track: list[int]
     anchor: Node
     """The node it holds locked: its matched prefix, then the end of what it inserted."""
@@ -378,44 +388,95 @@ class Lease:
 
 
 class RadixLedger:
-    """Share read-only KV pages with a private mutable state slot per admitted request."""
+    """Prefix-caching ledger over one paged state kind and zero or one per-request slot kind."""
 
     def __init__(self, declarations: Sequence[StateDecl], *, track_interval: int = 256,
                  max_states_per_path: int = -1, replay_tokens: int = 1) -> None:
         if replay_tokens < 1:
             raise ValueError("alloc.prefix_replay_tokens must be positive")
         self.replay_tokens = replay_tokens
-        kinds = {(d.kind, d.lifetime) for d in declarations}
-        self.slot_kind = SWA if (SWA, "slot") in kinds else GDN
-        if kinds != {(KV, "request"), (self.slot_kind, "slot")} or any(d.snapshot_every for d in declarations):
-            raise ValueError(f"the prefix cache (alloc.radix_cache) takes {KV} pages and {GDN} or {SWA} slots; the model "
-                             f"declares {sorted(kinds)}: set alloc.radix_cache = false")
-        pages = {d.tokens_per_item for d in declarations if d.kind == KV}
+        if not declarations or any(d.snapshot_every for d in declarations):
+            raise ValueError("the prefix cache (alloc.radix_cache) requires one paged state kind and at most one slot "
+                             "kind with snapshot_every = 0: set alloc.radix_cache = false")
+        by_kind: dict[str, list[StateDecl]] = {}
+        for d in declarations:
+            by_kind.setdefault(d.kind, []).append(d)
+        if any(len({d.lifetime for d in ds}) != 1 for ds in by_kind.values()):
+            raise ValueError("declarations of one state kind must share one lifetime")
+        paged_kinds = [k for k, ds in by_kind.items() if ds[0].lifetime == "request"]
+        slot_kinds = [k for k, ds in by_kind.items() if ds[0].lifetime == "slot"]
+        if len(paged_kinds) != 1 or len(slot_kinds) > 1:
+            kinds = sorted({(d.kind, d.lifetime) for d in declarations})
+            raise ValueError(f"the prefix cache (alloc.radix_cache) requires one paged kind and at most one slot kind; "
+                             f"the model declares {kinds}: set alloc.radix_cache = false")
+        self.kv_kind: str = paged_kinds[0]
+        self.slot_kind: str | None = slot_kinds[0] if slot_kinds else None
+        pages = {d.tokens_per_item for d in by_kind[self.kv_kind]}
         if len(pages) != 1 or min(pages) <= 0:
-            raise ValueError(f"{KV} layers must share one positive page size")
+            raise ValueError(f"{self.kv_kind} layers must share one positive page size")
         if track_interval <= 0 or max_states_per_path == 0 or max_states_per_path < -1:
             raise ValueError("alloc.mamba_track_interval must be positive, alloc.mamba_max_states_per_path -1 "
                              "(no limit) or positive")
         self.page = pages.pop()
-        if self.slot_kind == GDN and max(FLA_CHUNK, self.page) % min(FLA_CHUNK, self.page):
-            # Else a state would be kept where the GDN kernels have none (Antigravity, #59).
-            raise ValueError(f"state.kv.page_size = {self.page}: with the prefix cache, it or the GDN kernels' "
-                             f"chunk ({FLA_CHUNK}) must divide the other (as SGLang's), or alloc.radix_cache = false")
-        if self.slot_kind == GDN and track_interval % self.page:  # SGLang's mamba_hook
-            raise ValueError(f"alloc.mamba_track_interval = {track_interval} must be a multiple of "
-                             f"state.kv.page_size = {self.page} (as SGLang's)")
-        self.chunk = max(FLA_CHUNK, self.page) if self.slot_kind == GDN else self.page
-        """``mamba_cache_chunk_size``."""
+        self.checkpoint_mode: Literal["none", "track", "snapshot"] = "none"
+        self.slots_per_request = STATES_PER_REQUEST + TRACKING_SLOTS
+        if self.slot_kind is not None:
+            slot_decls = by_kind[self.slot_kind]
+            modes = {d.checkpoint_mode for d in slot_decls}
+            aligns = {d.checkpoint_align for d in slot_decls}
+            budgets = {d.slots_per_request for d in slot_decls}
+            if len(modes) != 1 or len(aligns) != 1 or len(budgets) != 1:
+                raise ValueError(f"{self.slot_kind} layers must agree on checkpoint_mode, checkpoint_align, and "
+                                 "slots_per_request")
+            decl_mode = modes.pop()
+            decl_align = aligns.pop()
+            decl_budget = budgets.pop()
+            if decl_align < 0 or decl_budget < 0:
+                raise ValueError(f"{self.slot_kind}: checkpoint_align and slots_per_request must be >= 0")
+            if decl_budget:
+                min_slots = 1 + TRACKING_SLOTS
+                if decl_budget < min_slots:
+                    raise ValueError(f"{self.slot_kind}: slots_per_request = {decl_budget} must be >= {min_slots}")
+                self.slots_per_request = decl_budget
+            if decl_mode == "auto":
+                if decl_align > 0:
+                    mode: Literal["track", "snapshot"] = "track"
+                    align = decl_align
+                elif self.slot_kind in _LEGACY_SLOT_DEFAULTS:
+                    mode, align = _LEGACY_SLOT_DEFAULTS[self.slot_kind]
+                else:
+                    mode, align = "snapshot", 0
+            elif decl_mode == "track":
+                mode = "track"
+                align = decl_align
+            elif decl_mode == "snapshot":
+                mode = "snapshot"
+                align = decl_align
+            else:
+                raise ValueError(f"{self.slot_kind}: unsupported checkpoint_mode {decl_mode!r}")
+            self.checkpoint_mode = mode
+            if mode == "track":
+                align = align or self.page
+                if max(align, self.page) % min(align, self.page):
+                    raise ValueError(f"page_size = {self.page}: with the prefix cache, it or {self.slot_kind}'s "
+                                     f"checkpoint alignment ({align}) must divide the other, or alloc.radix_cache = false")
+                if track_interval % self.page:
+                    raise ValueError(f"alloc.mamba_track_interval = {track_interval} must be a multiple of "
+                                     f"page_size = {self.page}")
+                self.chunk = max(align, self.page)
+            else:
+                self.chunk = self.page
+        else:
+            self.chunk = self.page
         self.grid = math.lcm(self.chunk, self.page)
-        """``mamba_checkpoint_grid``: where a state may enter the tree."""
-        self.decode_grid = math.lcm(self.grid, track_interval)
-        """``mamba_track_grid``: where decoding tracks its state."""
+        self.decode_grid = math.lcm(self.grid, track_interval) if self.slot_kind is not None else self.page
         self.max_states_per_path = max_states_per_path
         self.matches: dict[int, tuple[int, int, Match]] = {}
         """``(tree.version, tree.insert_version, Match)`` of the requests still waiting."""
         self.tree = self._new_tree()
-        self.capacity = {KV: 0, self.slot_kind: 0}
-        self.free = {KV: Free(), self.slot_kind: Free()}
+        kinds_list = [self.kv_kind] + ([self.slot_kind] if self.slot_kind is not None else [])
+        self.capacity: dict[str, int] = {k: 0 for k in kinds_list}
+        self.free: dict[str, Free] = {k: Free() for k in kinds_list}
         self.holdings: dict[int, Holding] = {}
         self.reservations: dict[tuple[int, int], Reservation] = {}
         self.releases: dict[int, tuple[int, Sequence[int]]] = {}
@@ -430,7 +491,7 @@ class RadixLedger:
 
     def _new_tree(self) -> RadixTree:
         self.matches.clear()  # a new tree counts its versions from 0 again
-        return RadixTree(self.page, self.max_states_per_path)
+        return RadixTree(self.page, self.max_states_per_path, require_state=self.slot_kind is not None)
 
     @property
     def align(self) -> int:
@@ -441,7 +502,9 @@ class RadixLedger:
 
     @property
     def max_requests(self) -> int | None:
-        return self.capacity[self.slot_kind] // (STATES_PER_REQUEST + TRACKING_SLOTS)  # _calculate_mamba_ratio
+        if self.slot_kind is None:
+            return None
+        return self.capacity[self.slot_kind] // self.slots_per_request
 
     def _count(self, tokens: int) -> int:
         return (tokens + self.page - 1) // self.page
@@ -449,8 +512,9 @@ class RadixLedger:
     # ---------------------------------------------------------------- capacity
 
     def set_capacity(self, items: Mapping[str, int]) -> None:
-        if set(items) != {KV, self.slot_kind}:
-            raise ValueError(f"capacities for {sorted(items)}, but the declared kinds are {sorted([KV, self.slot_kind])}")
+        expected = {self.kv_kind} | ({self.slot_kind} if self.slot_kind is not None else set())
+        if set(items) != expected:
+            raise ValueError(f"capacities for {sorted(items)}, but the declared kinds are {sorted(expected)}")
         if self.ready and dict(items) == self.capacity:
             return  # an idle worker says it again
         if not (self.holdings or self.reservations or self.releases or self.leases):
@@ -464,13 +528,18 @@ class RadixLedger:
                 self.free[kind].extend(range(self.capacity[kind], n))
         self.capacity = dict(items)
         self.ready = True
-        cap = self.max_requests
-        print(f"core.state.alloc: prefix cache on, {items[self.slot_kind]} {self.slot_kind} for at most {cap} requests at once "
-              f"({STATES_PER_REQUEST + TRACKING_SLOTS} per request, as SGLang's)", file=sys.stderr, flush=True)
+        if self.slot_kind is not None:
+            cap = self.max_requests
+            print(f"core.state.alloc: prefix cache on, {items[self.slot_kind]} {self.slot_kind} for at most {cap} "
+                  f"requests at once ({self.slots_per_request} per request)", file=sys.stderr,
+                  flush=True)
+        else:
+            print(f"core.state.alloc: prefix cache on (paged only: {items[self.kv_kind]} {self.kv_kind} pages)",
+                  file=sys.stderr, flush=True)
 
     def flush(self) -> None:
         self.stale = True
-        self.matches.clear()  # nothing is matched from now on (Antigravity, #59)
+        self.matches.clear()
         self._flush_if_idle()
 
     def _flush_if_idle(self) -> None:
@@ -480,8 +549,11 @@ class RadixLedger:
             self.stale = False
 
     def fits(self, tokens: int) -> bool:
-        return (self.ready and self._count(tokens) <= self.capacity[KV]
-                and 1 + TRACKING_SLOTS <= self.capacity[self.slot_kind] and bool(self.max_requests))
+        if not self.ready or self._count(tokens) > self.capacity[self.kv_kind]:
+            return False
+        if self.slot_kind is None:
+            return True
+        return 1 + TRACKING_SLOTS <= self.capacity[self.slot_kind] and bool(self.max_requests)
 
     # ---------------------------------------------------------------- items
 
@@ -489,19 +561,21 @@ class RadixLedger:
         """``evict_for_alloc``, then ``n`` items, or none at all."""
         free = self.free[kind]
         if len(free) < n:
-            if kind == KV:
+            if kind == self.kv_kind:
                 pages, states = self.tree.evict_pages(n - len(free))
             else:
                 pages, states = self.tree.evict_states(n - len(free))
-            self.free[KV].extend(pages)
-            self.free[self.slot_kind].extend(states)
+            self.free[self.kv_kind].extend(pages)
+            if self.slot_kind is not None and states:
+                self.free[self.slot_kind].extend(states)
         if len(free) < n:
             return None
         return [free.pop() for _ in range(n)]
 
     def _flush_capped(self) -> None:
         if self.tree.freed_states:
-            self.free[self.slot_kind].extend(self.tree.freed_states)
+            if self.slot_kind is not None:
+                self.free[self.slot_kind].extend(self.tree.freed_states)
             self.tree.freed_states.clear()
 
     def _limit(self, prompt: Sequence[int]) -> Sequence[int]:
@@ -519,18 +593,20 @@ class RadixLedger:
             v_tree, v_ins, prev = cached
             if v_tree == self.tree.version:
                 return prev
-            node_valid = prev.node is self.tree.root or prev.node.state is not None
+            node_valid = (prev.node is self.tree.root
+                          or (prev.node.alive and (self.slot_kind is None or prev.node.state is not None)))
             if node_valid and v_ins == self.tree.insert_version and prev.kv == prev.node.depth:
                 self.matches[request] = (self.tree.version, self.tree.insert_version, prev)
                 return prev
-            if prev.node is not self.tree.root and prev.node.state is not None:
+            if node_valid and prev.node is not self.tree.root:
                 start = prev.node
         m = self.tree.match(self._limit(prompt), start=start)
         self.matches[request] = (self.tree.version, self.tree.insert_version, m)
         return m
 
     def match(self, request: int, prompt: Sequence[int]) -> int:
-        return self._resolve_match(request, prompt).prefix
+        m = self._resolve_match(request, prompt)
+        return m.kv if self.slot_kind is None else m.prefix
 
     def admit(self, request: int, prompt: Sequence[int], tokens: int, step: int) -> Admitted | None:
         if request in self.holdings:
@@ -540,36 +616,50 @@ class RadixLedger:
             return None
         m = self._resolve_match(request, prompt)
         anchor = m.node
+        if self.slot_kind is None and m.kv > anchor.depth:
+            anchor = self.tree.split_at(anchor, self._limit(prompt), m.kv)
+        prefix = anchor.depth
         self.tree.lock(anchor)  # before anything is taken: eviction must not take the prefix
         prefix_pages = self.tree.pages_to(anchor)
-        pages = self._take(KV, max(0, self._count(tokens) - len(prefix_pages)))
-        slots = self._take(self.slot_kind, 1 + TRACKING_SLOTS) if pages is not None else None
+        pages = self._take(self.kv_kind, max(0, self._count(tokens) - len(prefix_pages)))
+        if self.slot_kind is not None:
+            slots = self._take(self.slot_kind, 1 + TRACKING_SLOTS) if pages is not None else None
+        else:
+            slots = []
         if pages is None or slots is None:
-            self.free[KV].extend(pages or [])
+            self.free[self.kv_kind].extend(pages or [])
             self.tree.unlock(anchor)
             return None
         self.tree.touch(anchor)
         self.matches.pop(request, None)  # no longer waiting
         aligned = m.kv // self.grid * self.grid
-        hit = anchor is not self.tree.root
+        hit = self.slot_kind is not None and anchor is not self.tree.root
         if hit:
             self.tree.lock(anchor)  # the restore source, until the state is copied
+        run_slot = slots[0] if self.slot_kind is not None else None
+        track_slots = slots[1:] if self.slot_kind is not None else []
         self.holdings[request] = Holding(
-            len(prompt), [*prefix_pages, *pages], set(pages), slots[0], slots[1:], anchor,
-            anchor if hit else None, m.prefix, aligned if aligned > m.prefix else None, restored=not hit,
-            committed=m.prefix)
-        self.reservations[step, request] = Reservation(m.prefix, admission=True)
-        return Admitted(m.prefix, {KV: [*prefix_pages, *pages], self.slot_kind: [slots[0]]})
+            len(prompt), [*prefix_pages, *pages], set(pages), run_slot, track_slots, anchor,
+            anchor if hit else None, prefix, aligned if aligned > prefix else None, restored=not hit,
+            committed=prefix)
+        self.reservations[step, request] = Reservation(prefix, admission=True)
+        out_items: dict[str, list[int]] = {self.kv_kind: [*prefix_pages, *pages]}
+        if self.slot_kind is not None:
+            assert run_slot is not None
+            out_items[self.slot_kind] = [run_slot]
+        return Admitted(prefix, out_items)
 
     def _track(self, h: Holding, start: int, upto: int) -> tuple[int, bool] | None:
         """Where this step's state enters the tree, if it does, and whether it decodes."""
+        if self.slot_kind is None:
+            return None
         if start >= h.prompt:  # prepare_for_decode
             return (upto, True) if upto % self.decode_grid == 0 else None
-        if self.slot_kind == SWA:
+        if self.checkpoint_mode == "snapshot":
             bound = min(upto, max(0, h.prompt - self.replay_tokens))
             at = bound // self.page * self.page
             return (at, False) if at > start else None
-        n = upto - start  # _mamba_radix_cache_v2_req_prepare_for_extend, without DCP
+        n = upto - start
         if n < self.grid:
             return None
         at = start + n // self.grid * self.grid
@@ -583,7 +673,7 @@ class RadixLedger:
         r = self.reservations.setdefault((step, request), Reservation(h.position))
         r.upto, r.speculative = upto, speculative
         start = h.position
-        added = self._take(KV, max(0, self._count(upto) - len(h.pages)))
+        added = self._take(self.kv_kind, max(0, self._count(upto) - len(h.pages)))
         if added is None:
             self.cancel(request, step)
             return None
@@ -591,36 +681,38 @@ class RadixLedger:
         h.own.update(added)
         r.pages.extend(added)
         restore: dict[str, tuple[int, int]] = {}
-        if not h.restored and h.restore_step is None:
-            assert h.restore_from is not None and h.restore_from.state is not None
-            restore[self.slot_kind] = (h.restore_from.state, h.run)
-            h.restore_step, r.restore = step, True
         track: dict[str, tuple[int, int]] = {}
         snapshot: tuple[tuple[str, int, int], ...] = ()
-        if speculative:
-            # Every speculative decode step carries the next tracking slot (SGLang's
-            # mamba_track_indices); whether it crosses a boundary is known once it retired. Two in
-            # flight share the slot: one step crosses at most one boundary (mamba_track_interval
-            # >= num_draft_tokens), and two in a row do not (a boundary every decode_grid tokens).
-            track[self.slot_kind] = (h.track[h.next_idx], -self.decode_grid)
-            r.track, r.decode = (h.next_idx, -self.decode_grid), True
-            where = None
-        else:
-            where = self._track(h, start, upto)
-        if where is not None:
-            idx = h.next_idx
-            if self.slot_kind == SWA and where[0] == upto:
-                snapshot = ((SWA, h.run, h.track[idx]),)
+        if self.slot_kind is not None:
+            assert h.run is not None
+            if not h.restored and h.restore_step is None:
+                assert h.restore_from is not None and h.restore_from.state is not None
+                restore[self.slot_kind] = (h.restore_from.state, h.run)
+                h.restore_step, r.restore = step, True
+            if speculative:
+                track[self.slot_kind] = (h.track[h.next_idx], -self.decode_grid)
+                r.track, r.decode = (h.next_idx, -self.decode_grid), True
+                where = None
             else:
-                track[self.slot_kind] = (h.track[idx], where[0])
-            r.track, r.decode = (idx, where[0]), where[1]
-            h.next_idx = 1 - idx
+                where = self._track(h, start, upto)
+            if where is not None:
+                idx = h.next_idx
+                if self.checkpoint_mode == "snapshot" and where[0] == upto:
+                    snapshot = ((self.slot_kind, h.run, h.track[idx]),)
+                else:
+                    track[self.slot_kind] = (h.track[idx], where[0])
+                r.track, r.decode = (idx, where[0]), where[1]
+                h.next_idx = 1 - idx
         h.position = upto
-        return Reserved({KV: added} if added else {}, restore, track, snapshot)
+        return Reserved({self.kv_kind: added} if added else {}, restore, track, snapshot)
 
     def items(self, request: int) -> dict[str, list[int]]:
         h = self.holdings[request]
-        return {KV: list(h.pages), self.slot_kind: [h.run]}
+        out = {self.kv_kind: list(h.pages)}
+        if self.slot_kind is not None:
+            assert h.run is not None
+            out[self.slot_kind] = [h.run]
+        return out
 
     def cancel(self, request: int, step: int) -> None:
         h = self.holdings.get(request)
@@ -630,7 +722,7 @@ class RadixLedger:
         if r.admission:
             self._drop(request, h)
             return
-        self.free[KV].extend(r.pages)
+        self.free[self.kv_kind].extend(r.pages)
         h.own.difference_update(r.pages)
         del h.pages[len(h.pages) - len(r.pages):]
         h.position = r.previous
@@ -641,8 +733,10 @@ class RadixLedger:
 
     def _drop(self, request: int, h: Holding) -> None:
         """Everything the request holds goes back; nothing enters the tree."""
-        self.free[KV].extend(h.own)
-        self.free[self.slot_kind].extend([h.run, *h.track])
+        self.free[self.kv_kind].extend(h.own)
+        if self.slot_kind is not None:
+            assert h.run is not None
+            self.free[self.slot_kind].extend([h.run, *h.track])
         self.tree.unlock(h.anchor)
         if h.restore_from is not None:
             self.tree.unlock(h.restore_from)
@@ -666,7 +760,6 @@ class RadixLedger:
                 assert advanced is not None
                 start, end = h.committed, h.committed + advanced[request]
                 if r.track is not None and start // self.decode_grid != end // self.decode_grid:
-                    # _verify_commit_step_indices: the worker kept the state at the boundary
                     h.prev_seqlen = h.last_seqlen
                     h.last_seqlen, h.last_idx = end // self.decode_grid * self.decode_grid, r.track[0]
                     h.next_idx = 1 - r.track[0]
@@ -700,9 +793,9 @@ class RadixLedger:
 
     # ---------------------------------------------------------------- into the tree
 
-    def _insert(self, request: int, h: Holding, tokens: Sequence[int], length: int, state: int) -> bool:
-        """``checkpoint_into_tree`` of ``tokens[:length]`` with ``state`` at its end. Returns whether
-        the tree took ``state``."""
+    def _insert(self, request: int, h: Holding, tokens: Sequence[int], length: int, state: int | None) -> bool:
+        """``checkpoint_into_tree`` of ``tokens[:length]`` with optional ``state`` at its end. Returns
+        whether the tree took ``state`` (or inserted pages when ``state`` is ``None``)."""
         anchor = h.anchor if h.anchor.depth <= length else self.tree.root
         pages = h.pages[:length // self.page]
         got = self.tree.insert(tokens[:length], pages, state, anchor=anchor)
@@ -721,10 +814,15 @@ class RadixLedger:
 
     def commit(self, request: int, prompt: Sequence[int]) -> None:
         h = self.holdings.get(request)
-        if h is None or request in self.releases:
+        if h is None or request in self.releases or self.stale:
+            return
+        if self.slot_kind is None:
+            length = min(h.committed, len(prompt)) // self.page * self.page
+            if length > h.anchor.depth:
+                self._insert(request, h, prompt, length, None)
             return
         length, h.last_seqlen, h.prev_seqlen = h.last_seqlen, None, None
-        if length is None or length > h.position or not h.restored or self.stale:
+        if length is None or length > h.position or not h.restored:
             return
         assert length % self.page == 0, f"a tracked state at {length}, not on a page"
         new = self._take(self.slot_kind, 1)  # donate_tracking_slot
@@ -742,7 +840,7 @@ class RadixLedger:
         if h is None:
             return False
         shared = [i for i, p in enumerate(h.pages) if p not in h.own]
-        fresh = self._take(KV, len(shared))  # the anchor is still locked: its pages are not evicted
+        fresh = self._take(self.kv_kind, len(shared))  # the anchor is still locked: its pages are not evicted
         if fresh is None:
             return False
         for i, p in zip(shared, fresh, strict=True):
@@ -777,17 +875,24 @@ class RadixLedger:
             self._finish(request, tokens)
 
     def _finish(self, request: int, tokens: Sequence[int]) -> None:
-        """``release_kv_cache`` with ``checkpoint``: the request's last tracked state, and the KV up to
-        it, enter the tree; everything else goes back."""
+        """``release_kv_cache`` with ``checkpoint``: the request's last cached prefix enters the tree;
+        everything else goes back."""
         h = self.holdings[request]
         keep: int | None = None
-        checkpoint = self._finished_checkpoint(h, len(tokens)) if h.restored and not self.stale else None
-        if checkpoint is not None and checkpoint[0] > 0:
-            length, idx = checkpoint
-            if self._insert(request, h, tokens, length, h.track[idx]):
-                keep = idx
-        self.free[KV].extend(h.own)
-        self.free[self.slot_kind].extend([h.run, *(s for i, s in enumerate(h.track) if i != keep)])
+        if self.slot_kind is None:
+            length = min(h.committed, len(tokens)) // self.page * self.page
+            if not self.stale and length > h.anchor.depth:
+                self._insert(request, h, tokens, length, None)
+        else:
+            checkpoint = self._finished_checkpoint(h, len(tokens)) if h.restored and not self.stale else None
+            if checkpoint is not None and checkpoint[0] > 0:
+                length, idx = checkpoint
+                if self._insert(request, h, tokens, length, h.track[idx]):
+                    keep = idx
+        self.free[self.kv_kind].extend(h.own)
+        if self.slot_kind is not None:
+            assert h.run is not None
+            self.free[self.slot_kind].extend([h.run, *(s for i, s in enumerate(h.track) if i != keep)])
         self.tree.unlock(h.anchor)
         self._restored(h)
         del self.holdings[request]
@@ -805,32 +910,36 @@ class RadixLedger:
     # ---------------------------------------------------------------- lower tiers (hierarchy.py)
 
     def lease(self, node: Node, pages: int = 0, slot: bool = False) -> Lease | None:
-        """Lock ``node``, and take ``pages`` pages and a slot (evicting as admissions do) for a
-        checkpoint below it; ``None`` if they are not there, and nothing is held."""
+        """Lock ``node``, and take ``pages`` pages and an optional slot (evicting as admissions do)
+        for a checkpoint below it; ``None`` if they are not there, and nothing is held."""
+        need_slot = slot and self.slot_kind is not None
         self.tree.lock(node)
-        got = self._take(KV, pages)
-        state = self._take(self.slot_kind, 1) if slot and got is not None else []
+        got = self._take(self.kv_kind, pages)
+        if need_slot and got is not None:
+            assert self.slot_kind is not None
+            state = self._take(self.slot_kind, 1)
+        else:
+            state = []
         if got is None or state is None:
-            self.free[KV].extend(got or [])
+            self.free[self.kv_kind].extend(got or [])
             self.tree.unlock(node)
             return None
-        lease = Lease(node, got, state[0] if slot else None)
+        lease = Lease(node, got, state[0] if need_slot else None)
         self.leases.append(lease)
         return lease
 
     def end_lease(self, lease: Lease) -> None:
         """What ``lease`` took goes back, and its node is unlocked."""
-        self.free[KV].extend(lease.pages)
-        if lease.slot is not None:
+        self.free[self.kv_kind].extend(lease.pages)
+        if lease.slot is not None and self.slot_kind is not None:
             self.free[self.slot_kind].extend([lease.slot])
         self._drop_lease(lease)
 
     def graft(self, lease: Lease, tokens: Sequence[int]) -> bool:
-        """A restore filled the lease's pages (``tokens`` past its node) and its slot (the state at the
-        end of ``tokens``): the checkpoint enters the tree under the node, as a request's would. What
-        the tree already had goes back. ``False``: the tree took no state (it had one there, or it was
-        flushed meanwhile)."""
-        if self.stale or lease.slot is None:
+        """A restore filled the lease's pages (``tokens`` past its node) and optional slot: the
+        checkpoint enters the tree under the node, as a request's would. What the tree already had
+        goes back."""
+        if self.stale or (self.slot_kind is not None and lease.slot is None):
             self.end_lease(lease)
             return False
         node = lease.node
@@ -838,8 +947,8 @@ class RadixLedger:
         assert len(tokens) % self.page == 0 and len(tokens) // self.page == first + len(lease.pages)
         got = self.tree.insert(tokens, [*self.tree.pages_to(node), *lease.pages], lease.slot, anchor=node)
         self._flush_capped()
-        self.free[KV].extend(lease.pages[i - first] for i in got.dups)
-        if got.state_existed:
+        self.free[self.kv_kind].extend(lease.pages[i - first] for i in got.dups)
+        if self.slot_kind is not None and got.state_existed and lease.slot is not None:
             self.free[self.slot_kind].extend([lease.slot])
         self._drop_lease(lease)
         return not got.state_existed
@@ -863,12 +972,20 @@ class RadixLedger:
 
     def check(self) -> list[str]:
         tree_pages, tree_states = self.tree.held()
-        held = {KV: [*tree_pages, *(p for h in self.holdings.values() for p in h.own),
-                     *(p for lease in self.leases for p in lease.pages)],
-                self.slot_kind: [*tree_states, *(s for h in self.holdings.values() for s in (h.run, *h.track)),
-                                 *(lease.slot for lease in self.leases if lease.slot is not None)]}
+        held: dict[str, list[int]] = {
+            self.kv_kind: [*tree_pages, *(p for h in self.holdings.values() for p in h.own),
+                           *(p for lease in self.leases for p in lease.pages)],
+        }
+        kinds = [self.kv_kind]
+        if self.slot_kind is not None:
+            held[self.slot_kind] = [
+                *tree_states,
+                *(s for h in self.holdings.values() if h.run is not None for s in (h.run, *h.track)),
+                *(lease.slot for lease in self.leases if lease.slot is not None),
+            ]
+            kinds.append(self.slot_kind)
         errors = []
-        for kind in (KV, self.slot_kind):
+        for kind in kinds:
             ids = sorted([*self.free[kind].returned, *held[kind]])
             if ids != list(range(self.free[kind].fresh, self.capacity[kind])):
                 errors.append(f"{kind}: free, held and cached items disagree")

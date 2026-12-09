@@ -386,11 +386,23 @@ class RegistryStore:
         return (int(row["pkgs"]), int(row["rels"])) if row is not None else (0, 0)
 
 
+def sample_install_target(index: dict[str, list[dict[str, Any]]]) -> str:
+    """Pick a representative package name from ``index`` (preferring a ``model`` package)."""
+    for name, rels in index.items():
+        if rels:
+            top = rels[0]
+            cat = (top.get("manifest") or {}).get("category") or top.get("category")
+            if cat == "model":
+                return name
+    return next((name for name, rels in index.items() if rels), "<model-pkg>")
+
+
 def _render_web_ui(store: RegistryStore, base_url: str) -> str:
     index = store.get_index()
     pkgs_count, rels_count = store.stats()
     payload = safe_json_for_script({"base_url": base_url, "packages": index})
     safe_base = html.escape(base_url)
+    sample_pkg = html.escape(sample_install_target(index))
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -429,7 +441,7 @@ def _render_web_ui(store: RegistryStore, base_url: str) -> str:
     <h1>RSInfer Package Registry</h1>
     <div class="stats">{pkgs_count} packages &middot; {rels_count} immutable releases &middot; Endpoint: <code>{safe_base}</code></div>
   </div>
-  <div class="cmd">RSINFER_REGISTRY={safe_base} rsinfer pkg install qwen38 -w ./ws</div>
+  <div class="cmd">RSINFER_REGISTRY={safe_base} rsinfer pkg install {sample_pkg} -w ./ws</div>
 </header>
 <div class="toolbar">
   <input id="q" placeholder="Search by name, tag, capability, arch (sm100/sm103), or description..." />

@@ -6,8 +6,9 @@ does not need another shared Protocol here.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Protocol
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Protocol, runtime_checkable
 
 from core.contracts.state import StateDecl
 from core.contracts.tensor import Binding
@@ -59,17 +60,40 @@ class StateStore(Protocol):
 
 
 class StateHolder(Protocol):
-    """``state.holder@1``: how many items each state kind gets from the device memory, as SGLang
-    sizes its pools (``mem_fraction_static``, ``mamba_full_memory_ratio``, ``max_mamba_cache_size``).
+    """``state.holder@1``: how many items each state kind gets from the device memory.
     The model sizes every kind at once, once its weights are allocated and before the stores
     allocate; a store with no count of its own takes the holder's. VMM reserve and grow come later
     (stage2-contract.md §10.3)."""
 
-    def size(self, states: Sequence[StateDecl], weights_bytes: int) -> Mapping[str, int]:
+    def size(self, states: Sequence[StateDecl], weights_bytes: int,
+             *, extra_item_bytes: Mapping[str, int] | None = None,
+             fixed_items: Mapping[str, int] | None = None) -> Mapping[str, int]:
         """Items per kind for ``states`` (every layer's declarations), the weights taking
-        ``weights_bytes`` of the device. Raises if a kind would get none."""
+        ``weights_bytes`` of the device. Optional ``extra_item_bytes`` adds per-item auxiliary
+        storage to a kind's cost; optional ``fixed_items`` bills explicitly configured counts
+        before sizing remaining auto-sized pools. Raises if a kind would get none."""
         ...
 
     def items(self, kind: str) -> int:
         """What ``size`` gave ``kind``; 0 if it was not sized."""
         ...
+
+
+@dataclass(frozen=True)
+class StoreAttachContext:
+    """Uniform attachment context handed by ``executors.pytorch`` to optional store extensions."""
+
+    stores: Mapping[str, Any]
+    states: Sequence[StateDecl]
+    synchronize: Callable[[], None]
+
+
+@runtime_checkable
+class StoreAttachment(Protocol):
+    """Optional worker extension (tiered cache, state transfer, ...) attaching to model stores."""
+
+    def attach(self, ctx: StoreAttachContext) -> Callable[[], None]: ...
+
+    def poll(self) -> None: ...
+
+    def quiesce(self) -> None: ...

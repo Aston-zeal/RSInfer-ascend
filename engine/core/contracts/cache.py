@@ -2,8 +2,8 @@
 ledger (``core.state.alloc``) and the workers' host cache (``state.host_cache``) name a checkpoint,
 the records on the two streams between them, and the host cache's calls in the worker.
 
-A checkpoint is what the GPU prefix cache keeps at a node with a slot state: the KV pages of its
-first ``n`` pages of tokens and the slot state after them (GDN, DS 1017's sliding window). Pages are
+A checkpoint is what the GPU prefix cache keeps at a node: the KV pages of its first ``n`` pages of
+tokens, plus any associated slot state after them (recurrent, sliding-window, or none for pure KV). Pages are
 named by chained hashes, as SGLang's HiCache names them (``get_hash_str``): the hash of a page
 commits to the namespace, the hash of the page before it and the page's tokens, so equal prefixes
 get equal names in every engine of one namespace, and a checkpoint is named by its last page's.

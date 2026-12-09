@@ -5,15 +5,15 @@ rows padded to the bucket with the padding row, the whole forward replayed."""
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, cast
 
 import torch
 
 from core.contracts.columns import Column
-from core.contracts.plan import Backend, PersistentBatch, PlanKey
+from core.contracts.plan import Backend, FetchBackend, PersistentBatch, PlanKey
 from core.contracts.records import BatchPlan
 from core.contracts.tensor import Tensor
-from unit.runtime.proxy import provision_of
+from unit.runtime.proxy import ServiceProxy, provision_of
 
 DEFAULT_MAX_BUCKET = 64
 """Without ``plan.graph_buckets``, the largest bucket; larger steps run eagerly. On a SM100 with
@@ -60,13 +60,21 @@ def padding_row() -> BatchPlan:
                      Column.of("i64", [0]), Column.of("u8", [0]), "decode", 0)
 
 
-def fetch(backends: Sequence[Backend], input_ids: Tensor, positions: Tensor) -> None:
-    """``Backend.fetch`` of the backends that have one: after ``prepare``, before the forward or the
-    replay, outside the graph, with the step's inputs as the forward gets them."""
+def fetch_backends(backends: Sequence[Backend]) -> list[FetchBackend]:
+    """Return the subset of ``backends`` implementing ``FetchBackend`` (precomputed off the hot path)."""
+    out: list[FetchBackend] = []
     for backend in backends:
-        hook = getattr(backend, "fetch", None)
-        if hook is not None:
-            hook(input_ids, positions)
+        target = provision_of(backend).target() if isinstance(backend, ServiceProxy) else backend
+        if isinstance(target, FetchBackend):
+            out.append(cast(FetchBackend, backend))
+    return out
+
+
+def fetch(backends: Sequence[Backend], input_ids: Tensor, positions: Tensor) -> None:
+    """``FetchBackend.fetch`` of the backends that implement it: after ``prepare``, before the
+    forward or the replay, outside the graph, with the step's inputs as the forward gets them."""
+    for backend in fetch_backends(backends):
+        backend.fetch(input_ids, positions)
 
 
 def eager_padding_step(batch: PersistentBatch, model: Any, backends: Sequence[Backend], stores: Sequence[Any],
@@ -111,6 +119,7 @@ class GraphPlan:
 
     def __init__(self, size: int, device: torch.device, backends: Sequence[Backend]) -> None:
         self.size, self.backends = size, list(backends)
+        self.fetchers = fetch_backends(self.backends)
         self.inputs = torch.zeros(size, dtype=torch.int64, device=device)
         self.positions = torch.zeros_like(self.inputs)
         self.last_index = torch.arange(size, device=device)
@@ -130,7 +139,8 @@ class GraphPlan:
         if n < self.size:
             self.inputs[n:].zero_()
             self.positions[n:].zero_()
-        fetch(self.backends, self.inputs, self.positions)
+        for fetcher in self.fetchers:
+            fetcher.fetch(self.inputs, self.positions)
         self.graph.replay()
         assert self.output is not None
         return self.output[:n]
@@ -148,7 +158,8 @@ class GraphPlan:
             store.clear(store.scratch())
         for backend in self.backends:
             backend.prepare(batch, padding_row(), PlanKey("decode", self.size))
-        fetch(self.backends, self.inputs, self.positions)
+        for fetcher in self.fetchers:
+            fetcher.fetch(self.inputs, self.positions)
         with torch.inference_mode():
             return model.forward(self.inputs, self.positions, self.last_index)
 
