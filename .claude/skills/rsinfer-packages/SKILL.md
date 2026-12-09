@@ -39,10 +39,12 @@ Use `./deploy/bin/rsinfer` (which respects `RSINFER_PYTHON`, active `$VIRTUAL_EN
 # Incremental layering from an existing workspace:
 ./deploy/bin/rsinfer pkg install hicache -w ./ws-plus --base-workspace ./ws
 
-# 4. Run Gate 0-3 verification (layout, static check_tree, optional pyright & pytest)
+# 4. Run Gate 0-3 verification (streams per-gate progress; --json outputs pure JSON)
+#    Note: --pyright requires pyright[nodejs] or node on PATH.
 ./deploy/bin/rsinfer pkg verify -w ./ws --pyright --pytest
 
-# 5. Serve from the assembled workspace (or generate synthetic checkpoints)
+# 5. Serve from the assembled workspace (prints readable startup progress on stderr while keeping raw logs in <run>/engine.log)
+#    Ensure the active Python / RSINFER_PYTHON matches the kernel runtimes locked in rsinfer.lock.toml (e.g. deep_gemm/flash_mla for kernels-deepinfer).
 ./deploy/bin/rsinfer serve /path/to/checkpoint --workspace ./ws --port 8000
 ./deploy/bin/rsinfer checkpoint --workspace ./ws --config /path/to/checkpoint --out ./rand-ckpt
 ```

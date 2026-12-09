@@ -10,6 +10,7 @@
 
 [![技术报告](https://img.shields.io/badge/技术报告-PDF-b91c1c.svg)](doc/RSInfer_Technical_Report.pdf)
 [![快速上手](https://img.shields.io/badge/快速上手-实操指南-0f766e.svg)](doc/quickstart_zh.md)
+[![官方包仓库](https://img.shields.io/badge/包生态-rsinfer--packages-0284c7.svg)](https://github.com/open-agent-infra/rsinfer-packages)
 [![TLA+ 形式化验证](https://img.shields.io/badge/变更协议-TLA%2B%20验证-1d4ed8.svg)](tests/framework/formal/README.md)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776ab.svg)](pyproject.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-green.svg)](LICENSE)
@@ -22,13 +23,14 @@
 
 ### 最新动态
 
+- **[2026-12]** **裸核心 + 模块化包生态（`rsinfer pkg`）现已上线！** `RSInfer`（`master`）精简为领域无关的微内核与通用运行底座，内置模块化包管理器（`deploy/bin/rsinfer pkg`），并配套官方公开包仓库 **[open-agent-infra/rsinfer-packages](https://github.com/open-agent-infra/rsinfer-packages)**（涵盖 `qwen38`、`ds1017`、`hicache` 以及 SM100/CUDA/Triton/FlashInfer/DeepInfer/TileLang 算子包与状态/层/策略包）。支持按需装配隔离工作区、实时热改（`control apply --source ./ws`）以及将验证通过的 RSI 成果一键导出发布（`pkg export` / `pkg publish`）。
 - **[2026-12]** RSInfer 技术报告 *RSInfer: Rethinking Inference Infrastructure When AI Agents Become the Systems Engineers* 现已正式发布！点击阅读完整 PDF：**[技术报告（arXiv 2612.05815）](https://arxiv.org/pdf/2612.05815v1)**。
 
 ![RSInfer 全景概览](doc/figures/fig1_headline.png)
 
 ### 核心亮点
 
-- **微内核架构，“一切皆可热插拔单元”：** RSInfer 将极简、领域无关的微内核框架本体（`engine/framework.toml`）与所有推理能力彻底解耦。调度策略、模型定义、注意力后端与算子全部封装为可热重载的**逻辑单元**，权重、KV 池与 NCCL 通信组则常驻在长寿命**状态单元**中。面对任意源码或配置改动，`core.deps` 会自动推导出**最小安全变更集合**（需要重载的单元、需要重录的 CUDA Graph 以及是否排空流量），在不重启进程、不丢显存的前提下完成秒级热更新。
+- **微内核裸核心 + 模块化包生态（`rsinfer pkg`）：** RSInfer 主仓库仅保留极简、领域无关的微内核框架本体（`engine/framework.toml`）与通用运行底座，模型定义、注意力/MoE 层、硬件算子、状态池、调度策略及可选功能（如 `hicache`）全部以独立版本包托管（[open-agent-infra/rsinfer-packages](https://github.com/open-agent-infra/rsinfer-packages)），按需装入隔离工作区（`rsinfer.lock.toml`）。运行时调度/模型/算子作为可热重载的**逻辑单元**，权重、KV 池与 NCCL 通信组常驻在长寿命**状态单元**中；面对任意源码或配置改动，`core.deps` 自动推导出**最小安全变更集合**，不重启进程、不丢显存完成秒级热更新。
 - **32×–98× 更快的热变更：** 单张 SM100 跑 `Qwen3.8-27B` 时，原地热改代码/配置仅需 **1.0–2.2 秒**（对比 SGLang/vLLM 64–104 秒重启）。在 4×SM100 跑 `DeepSeek-V4.1-Flash-1017`（552B MoE + 196B Engram，475.2 GiB 权重）的 6 小时自主优化会话中，Agent 完成 **95 次热更新、0 次重启**，代码热重载中位耗时 **5.18 秒**（比冷启动快 **63×–216×**），单场会话节省 **8–31 小时**重启等待。
 - **自主 RSI 全程零框架本体改动：** 无论是 `Qwen3.8-27B` 上 11 轮自主演化（约 75 次热 `apply`），还是 4×SM100 `DeepSeek-V4.1-Flash-1017` 上三条基准线的数十次连续优化（含单场 95 次热更新），所有改进全部落在可热重载的**单元（Unit）**中，**0 行改动**触及领域无关的微内核框架本体（`engine/framework.toml`）。
 - **前沿 SM100 实测性能：** 单卡 `Qwen3.8-27B` 上，Agent 演化后的 RSInfer 达到原生 SGLang Decode 吞吐的 **104.5%**、前缀缓存 TTFT 最高降低 **2.95×**、EAGLE/MTP 投机解码快 **+6.4–10.8%**；4×SM100 `DeepSeek-V4.1-Flash-1017` 上，官方 131K Prefill 与 Decode 扫描全档位超越原版及本地 Engram 版 DeepInfer，其中 Prefill 最高提升 **+13.0% / +9.9%**、Decode 最高提升 **+11.5%**；在真实多轮 **AgentX** 轨迹上，131K 验证集输出吞吐提升 **+25.6–26.5%**，256K 盲测集提升 **+19.0–31.8%**，中位与 P99 TTFT 最高缩短 **4.1×** 与 **2.7×**。
@@ -63,8 +65,8 @@
 ## 核心思路与系统架构
 
 - **每个模块都是一个“单元”**，单元是管理和重载的最小单位，进程只是装单元的容器。改了一个调度策略，只重载这一个单元，不重启任何进程。
-- **框架本身几乎不带领域概念**：没有内建的“调度器”“KV cache”“TP”，这些全是单元（共 44 个可热重载单元；`engine/framework.toml` 列出的微内核框架本体仅约 1 万行、占 `engine/` 24.6%）。框架只负责把单元拼起来、换下来，像一组微服务拼成一个引擎。
-- **持有显存的“状态单元”比逻辑单元活得长**：10 个长寿命**状态单元**持有权重、KV/GDN/SWA 显存池、NCCL 通信组与账本；34 个无状态**逻辑单元**（模型、层、算子、调度器、前端）秒级重载，改代码不会丢掉数百 GiB 的权重和 KV。
+- **领域无关的裸核心，按需从包生态装配**：`engine/framework.toml` 列出的微内核框架本体仅约 1 万行，不内建“调度器”“KV cache”“TP”等任何领域概念。本仓库仅保留微内核与通用运行骨架单元（`core.*`、`frontend.*`、`sched.reqs`、`worker.*`、`executors.pytorch`）；模型、层、硬件算子、状态池、调度策略和可选特性（`hicache`）通过 `rsinfer pkg install` 按需装入工作区（如技术报告中评测的 44 单元完整服务栈）。
+- **持有显存的“状态单元”比逻辑单元活得长**：长寿命**状态单元**（权重、分页 KV / GDN / SWA 显存池、主机缓存、专家布局、NCCL 通信组与账本）跨重载存活；无状态**逻辑单元**（模型、层、算子、调度器、前端）秒级重载，改代码不会丢掉数百 GiB 的权重和 KV。
 - **改动的代价由框架推导**：从“改了什么”算出“哪些单元要重载、哪些 CUDA graph 要重录、要不要排空请求”，只动真正受影响的部分。
 
 ![RSInfer 进程与单元全景图](doc/figures/fig2_arch_map.png)
@@ -194,10 +196,10 @@ source /path/to/venv/bin/activate
 # 若运行 DeepSeek-V4.1-Flash（DS1017）：
 # ./deploy/bin/rsinfer pkg install ds1017 -w ./ws-ds --mode copy
 
-# 4. 校验工作区目录、清单/导入规则，并可选执行 pyright / pytest
+# 4. 校验工作区目录、清单/导入规则，并可选执行 pyright / pytest（逐 gate 实时输出进度）
 ./deploy/bin/rsinfer pkg verify -w ./ws-qwen --pyright
 
-# 5. 从工作区启动 OpenAI 兼容服务（默认端口 8000，运行目录 run/rsinfer）
+# 5. 从工作区启动 OpenAI 兼容服务（默认端口 8000；屏幕实时显示人类可读启动日志，原始结构化日志保留在 <run>/engine.log）
 ./deploy/bin/rsinfer serve /path/to/Qwen3.8-27B --workspace ./ws-qwen --cuda-graph auto --hicache-size 2 --detach
 # 若为 4×SM100 DS1017（DP4/EP4）：
 # ./deploy/bin/rsinfer serve /path/to/DeepSeek-V4.1-Flash-1017 --workspace ./ws-ds --gpus 0,1,2,3 --cuda-graph auto --detach
@@ -283,8 +285,10 @@ RSInfer 核心仓库（微内核 + 通用运行底座 + deploy/pkg 包管理器�
 - [doc/quickstart_zh.md](doc/quickstart_zh.md)：快速上手与热更新实操指南（一键启停、OpenAI API、热改代码 Demo、日志路径与评测）。
 - [doc/modules.html](doc/modules.html)：**设计真源**（可交互单元全景图、单元清单、边规则与场景演示）。
 - [doc/specs/](doc/specs/)：框架本体七个组件规格、变更协议、CUDA Graph、前缀缓存、MTP 与 DS1017 规格。
-- [deploy/README.md](deploy/README.md)：`deploy/rsinfer.py` 完整命令与参数参考。
-- [.claude/skills/rsinfer/SKILL.md](.claude/skills/rsinfer/SKILL.md)：目录地图、热改开发规矩与 `# PROBE` 在线排查做法。
+- [deploy/README.md](deploy/README.md)：`deploy/rsinfer.py` 完整命令与参数参考（`serve`、`control`、`sleep`/`wake`、`checkpoint`、`pkg`）。
+- [open-agent-infra/rsinfer-packages](https://github.com/open-agent-infra/rsinfer-packages)：官方模块化包仓库（`qwen38`、`ds1017`、`hicache`、硬件算子库及状态/层/策略包）。
+- [.claude/skills/rsinfer-packages/SKILL.md](.claude/skills/rsinfer-packages/SKILL.md)：模块化包管理全流程指南（`pkg install`、`verify`、`export`、`sync`、`adapt`、`publish`、`build-static`、`serve-registry`）。
+- [.claude/skills/rsinfer/SKILL.md](.claude/skills/rsinfer/SKILL.md)：裸核心与工作区目录地图、热改开发规矩与 `# PROBE` 在线排查做法。
 
 ---
 

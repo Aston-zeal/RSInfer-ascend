@@ -10,6 +10,7 @@
 
 [![Technical Report](https://img.shields.io/badge/Technical%20Report-PDF-b91c1c.svg)](doc/RSInfer_Technical_Report.pdf)
 [![Quick Start](https://img.shields.io/badge/Quick%20Start-Guide-0f766e.svg)](doc/quickstart.md)
+[![Packages](https://img.shields.io/badge/Packages-rsinfer--packages-0284c7.svg)](https://github.com/open-agent-infra/rsinfer-packages)
 [![TLA+ Verified](https://img.shields.io/badge/Protocol-TLA%2B%20Verified-1d4ed8.svg)](tests/framework/formal/README.md)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776ab.svg)](pyproject.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-green.svg)](LICENSE)
@@ -22,13 +23,14 @@
 
 ### News
 
+- **[2026-12]** **Bare-Core + Modular Package Ecosystem (`rsinfer pkg`) is live!** `RSInfer` (`master`) is now a clean, model-agnostic bare-core engine with a built-in package manager (`deploy/bin/rsinfer pkg`), paired with the official public package registry **[open-agent-infra/rsinfer-packages](https://github.com/open-agent-infra/rsinfer-packages)** (models `qwen38` & `ds1017`, optional `hicache`, SM100/CUDA/Triton/FlashInfer/DeepInfer/TileLang kernels, states, layers, and scheduling policies). Install into isolated workspaces, iterate live with `control apply --source ./ws`, and ship verified RSI wins via `pkg export` / `pkg publish`.
 - **[2026-12]** Our technical report, *RSInfer: Rethinking Inference Infrastructure When AI Agents Become the Systems Engineers*, is now available! Read the full PDF here: **[Technical Report (arXiv 2612.05815)](https://arxiv.org/pdf/2612.05815v1)**.
 
 ![RSInfer at a Glance](doc/figures/fig1_headline.png)
 
 ### Key Highlights
 
-- **Microkernel Design, Everything Is a Hot-Pluggable Unit:** RSInfer keeps a minimal, domain-agnostic microkernel core (`engine/framework.toml`) separate from all serving logic. Schedulers, models, attention backends, and kernels are packaged as hot-reloadable **Logic Units**, while weights, KV pools, and NCCL communicators live in long-lived **State Units**. For any code or config edit, `core.deps` automatically derives the **minimal safe change set** (which units reload, which CUDA graphs recapture, and whether traffic must drain), allowing live updates to finish in seconds while GPU state stays resident.
+- **Microkernel Design, Bare Core + Modular Packages (`rsinfer pkg`):** RSInfer keeps a minimal, domain-agnostic microkernel core (`engine/framework.toml`) and shared runtime skeleton in this repository, while models, attention/MoE layers, hardware-specific kernels, state pools, scheduling policies, and optional features (`hicache`) ship as versioned packages ([open-agent-infra/rsinfer-packages](https://github.com/open-agent-infra/rsinfer-packages)). Installed into an isolated workspace (`rsinfer.lock.toml`), schedulers, models, and kernels run as hot-reloadable **Logic Units** while weights, KV pools, and NCCL communicators live in long-lived **State Units**. For any code or config edit, `core.deps` automatically derives the **minimal safe change set** (which units reload, which CUDA graphs recapture, and whether traffic must drain), allowing live updates to finish in seconds while GPU state stays resident.
 - **32×–98× Faster Live Mutations:** In-place code and configuration updates finish in **1.0–2.2 s** on 1×SM100 (`Qwen3.8-27B`) vs. 64–104 s restarts in SGLang/vLLM. On 4×SM100 serving `DeepSeek-V4.1-Flash-1017` (552B MoE + 196B Engram, 475.2 GiB checkpoint), an autonomous agent ran **95 live updates with zero restarts** in 6 hours at **5.18 s** median code-reload latency (**63×–216×** faster than cold boots), saving **8–31 hours** in a single session.
 - **Zero Framework-Core Edits During Autonomous RSI:** All autonomous optimization trajectories (11 rounds and ~75 live `apply`s on `Qwen3.8-27B`, plus all three `DeepSeek-V4.1-Flash-1017` benchmark campaigns including 95 live `apply`s on 4×SM100) landed entirely inside reloadable **Units**, with **zero edits** to the microkernel core (`engine/framework.toml`).
 - **Frontier SM100 Serving Performance:** On 1×SM100 `Qwen3.8-27B`, agent-evolved RSInfer reaches **104.5%** of native SGLang decode throughput, **up to 2.95×** lower prefix-cached TTFT, and **+6.4–10.8%** higher EAGLE/MTP throughput. On 4×SM100 `DeepSeek-V4.1-Flash-1017`, RSInfer outperforms DeepInfer and DeepInfer (Local Engram) at every point of the official 131K sweep (up to **+13.0% / +9.9%** prefill and **+11.5%** decode), and on real multi-turn **AgentX** traces delivers **+25.6–26.5%** output throughput on the 131K validation split and **+19.0–31.8%** on the 256K blind holdout while cutting median and P99 TTFT by up to **4.1×** and **2.7×**.
@@ -63,8 +65,8 @@ Build an inference engine **architected from the ground up to "safely change any
 ## Core Ideas & Architecture
 
 - **Every module is a "Unit."** A Unit is the smallest unit of management and hot-reloading; OS processes are merely containers for units. Change a scheduling policy, and only that unit reloads, with no process restarts.
-- **A domain-agnostic microkernel core.** The framework core (`engine/framework.toml`, ~10K LoC, 24.6% of `engine/`) has no built-in concept of tokens, schedulers, KV caches, or TP. All serving capabilities live in **44 hot-reloadable Units**, composed cleanly like in-process microservices.
-- **Long-lived State Units outlive stateless Logic Units.** 10 **State Units** hold GPU HBM pools, weights, NCCL communicators, and ledgers across reloads; 34 **Logic Units** (models, layers, kernels, schedulers, frontends) reload in seconds without dropping hundreds of gigabytes of weights or KV cache.
+- **A domain-agnostic bare core, assembled on demand from packages.** The framework microkernel (`engine/framework.toml`, ~10K LoC) has no built-in concept of tokens, schedulers, KV caches, or TP. This repository keeps only the microkernel plus shared runtime skeleton units (`core.*`, `frontend.*`, `sched.reqs`, `worker.*`, `executors.pytorch`), while models, layers, hardware kernels, state pools, scheduling policies, and features (`hicache`) are installed on demand from modular packages (`rsinfer pkg install`, e.g., assembling the 44-unit serving stacks evaluated in the technical report).
+- **Long-lived State Units outlive stateless Logic Units.** Long-lived **State Units** (weights, paged KV / GDN / SWA pools, host cache, expert placement, NCCL communicators, and ledgers) survive reloads; stateless **Logic Units** (models, layers, kernels, schedulers, frontends) reload in seconds without dropping hundreds of gigabytes of weights or KV cache.
 - **The framework derives the exact cost of every edit.** From *what changed*, `core.deps` automatically computes which units must reload, which CUDA graphs must be recaptured, and whether traffic must drain, touching only what is truly affected.
 
 ![RSInfer Process and Unit Architecture](doc/figures/fig2_arch_map.png)
@@ -194,10 +196,10 @@ source /path/to/venv/bin/activate
 # Or for DeepSeek-V4.1-Flash (DS1017):
 # ./deploy/bin/rsinfer pkg install ds1017 -w ./ws-ds --mode copy
 
-# 4. Verify workspace layout, static manifest/import checks, and optional pyright/pytest gates
+# 4. Verify workspace layout, static manifest/import checks, and optional pyright/pytest gates (streams per-gate progress)
 ./deploy/bin/rsinfer pkg verify -w ./ws-qwen --pyright
 
-# 5. Start serving from the workspace (OpenAI-compatible HTTP API on :8000)
+# 5. Start serving from the workspace (OpenAI-compatible HTTP API on :8000; streams readable startup progress to stderr while keeping raw logs in <run>/engine.log)
 ./deploy/bin/rsinfer serve /path/to/Qwen3.8-27B --workspace ./ws-qwen --cuda-graph auto --hicache-size 2 --detach
 # Or 4xSM100 DS1017 (DP4/EP4):
 # ./deploy/bin/rsinfer serve /path/to/DeepSeek-V4.1-Flash-1017 --workspace ./ws-ds --gpus 0,1,2,3 --cuda-graph auto --detach
@@ -283,8 +285,10 @@ RSInfer core (microkernel + shared runtime + deploy/pkg manager)
 - [doc/quickstart.md](doc/quickstart.md): Step-by-step serve, OpenAI API, live hot-reload demo, log inspection, and benchmark guide.
 - [doc/modules.html](doc/modules.html): Interactive unit architecture map, edge rules, and change scenarios (design source of truth).
 - [doc/specs/](doc/specs/): Specifications for the 7 framework-core components, change protocol, CUDA graphs, prefix caching, MTP, and DS1017.
-- [deploy/README.md](deploy/README.md): Complete `deploy/rsinfer.py` CLI reference (`serve`, `control`, `sleep`/`wake`, `checkpoint`).
-- [.claude/skills/rsinfer/SKILL.md](.claude/skills/rsinfer/SKILL.md): Repository directory map and agent workflow for live-engine development & `# PROBE` debugging.
+- [deploy/README.md](deploy/README.md): Complete `deploy/rsinfer.py` CLI reference (`serve`, `control`, `sleep`/`wake`, `checkpoint`, `pkg`).
+- [open-agent-infra/rsinfer-packages](https://github.com/open-agent-infra/rsinfer-packages): Official modular package registry (`qwen38`, `ds1017`, `hicache`, hardware kernel packs, state/layer/policy packages).
+- [.claude/skills/rsinfer-packages/SKILL.md](.claude/skills/rsinfer-packages/SKILL.md): Complete package manager guide (`pkg install`, `verify`, `export`, `sync`, `adapt`, `publish`, `build-static`, `serve-registry`).
+- [.claude/skills/rsinfer/SKILL.md](.claude/skills/rsinfer/SKILL.md): Bare-core & workspace directory map and agent workflow for live-engine development & `# PROBE` debugging.
 
 ---
 
