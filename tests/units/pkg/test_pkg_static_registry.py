@@ -143,3 +143,48 @@ def test_configured_registries_supports_registries_list_and_env_precedence(
         "http://127.0.0.1:8900",
         "https://open-agent-infra.github.io/rsinfer-packages",
     ]
+
+
+def test_pack_package_deterministic_and_merge_index_preserves_immutable_releases(tmp_path: Path) -> None:
+    """``pack_package`` sets gzip mtime=0 for bit-exact determinism, and ``--merge-index``
+    preserves unchanged releases verbatim while rejecting edits to non-unit files (e.g. tests/)."""
+    import time
+
+    from deploy.pkg.registry import pack_package
+
+    src = tmp_path / "pkgs"
+    pkg_dir = _make_static_pkg(src, "policy-det", "0.1.0", "policy.order@1", "policies.det_ord")
+
+    b1, s1, _ = pack_package(pkg_dir)
+    time.sleep(1.1)
+    b2, s2, _ = pack_package(pkg_dir)
+    assert b1 == b2 and s1 == s2
+
+    site1 = tmp_path / "site1"
+    build_static_registry([src], site1, public_url="https://example.invalid/reg")
+    idx1 = json.loads((site1 / "v1" / "index.json").read_text(encoding="utf-8"))
+    rec1 = idx1["packages"]["policy-det"][0]
+
+    # Rebuilding with --merge-index when nothing changed preserves existing record verbatim.
+    site2 = tmp_path / "site2"
+    sum2 = build_static_registry(
+        [src],
+        site2,
+        public_url="https://example.invalid/reg",
+        merge_existing_index=site1 / "v1" / "index.json",
+    )
+    assert sum2.artifacts == ()
+    idx2 = json.loads((site2 / "v1" / "index.json").read_text(encoding="utf-8"))
+    assert idx2["packages"]["policy-det"][0] == rec1
+
+    # Editing tests/ without bumping version must fail --merge-index immutability check.
+    test_file = pkg_dir / "tests" / "test_self.py"
+    test_file.write_text(test_file.read_text(encoding="utf-8") + "\n# mutated test\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="immutable release conflict"):
+        build_static_registry(
+            [src],
+            tmp_path / "site3",
+            public_url="https://example.invalid/reg",
+            merge_existing_index=site1 / "v1" / "index.json",
+        )
+
