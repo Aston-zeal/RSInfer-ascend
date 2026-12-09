@@ -43,13 +43,17 @@ from typing import TYPE_CHECKING, Any
 REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO), str(REPO / "engine")]
 
-from deploy.models import ds1017, qwen38  # noqa: E402
 from deploy.models.hf import cut, read_config  # noqa: E402
+from deploy.pkg.cli import register_pkg_subparser  # noqa: E402
+from deploy.pkg.env import probe_environment  # noqa: E402
+from deploy.pkg.manifest import discover_packages  # noqa: E402
+from deploy.pkg.recipes import RecipeEntry, discover_recipes, recipe_for_config  # noqa: E402
+from deploy.pkg.resolver import resolve_packages  # noqa: E402
+from deploy.pkg.workspace import assemble_workspace, default_registry_roots, read_lockfile  # noqa: E402
 
 if TYPE_CHECKING:
     from core.common.ids import UnitId
 
-RECIPES: tuple[types.ModuleType, ...] = (qwen38, ds1017)
 HOST = "host-a"
 SCHED = {"host": HOST, "role": "sched", "index": 0}
 SPEC_ALGORITHMS = {"EAGLE": "eagle", "NEXTN": "eagle"}
@@ -59,16 +63,29 @@ DEFAULT_RUN = Path("run/rsinfer")
 ENGINE_FILE = "engine.json"
 
 
-def recipe_for(cfg: dict[str, Any]) -> types.ModuleType:
-    for recipe in RECIPES:
-        if recipe.matches(cfg):
-            return recipe
-    kinds = cfg.get("architectures") or cfg.get("model_type")
-    raise SystemExit(f"no recipe in deploy/models/ serves {kinds}: known are {[r.NAME for r in RECIPES]}")
+def _add_package_units_to_sys_path(source: Path) -> None:
+    """Ensure ``source/engine`` (or monorepo package unit roots) are importable by recipes."""
+    eng = str(source.resolve() / "engine")
+    if eng not in sys.path:
+        sys.path.insert(0, eng)
+    if source.resolve() == REPO:
+        for units_dir in sorted((REPO / "packages").glob("*/*/units")):
+            s = str(units_dir)
+            if s not in sys.path:
+                sys.path.append(s)
 
 
-def env() -> dict[str, str]:
-    return {**os.environ, "PYTHONPATH": str(REPO / "engine")}
+def _installed_recipes(workspace: Path | None = None) -> list[RecipeEntry]:
+    return discover_recipes(workspace=workspace, repo_root=REPO)
+
+
+def recipe_for(cfg: dict[str, Any], *, workspace: Path | None = None) -> RecipeEntry:
+    return recipe_for_config(cfg, _installed_recipes(workspace), repo_root=REPO)
+
+
+def env(source: Path | None = None) -> dict[str, str]:
+    eng = str((source or REPO).resolve() / "engine")
+    return {**os.environ, "PYTHONPATH": eng}
 
 
 def worker_units(source: Path, recipe: types.ModuleType) -> list[UnitId]:
@@ -76,8 +93,51 @@ def worker_units(source: Path, recipe: types.ModuleType) -> list[UnitId]:
     another family runs stay out (two model units would both provide model@1)."""
     from core.sourcetree import read_tree
 
-    others = frozenset().union(*(r.WORKER_ONLY for r in RECIPES if r is not recipe))
-    return [u for u in read_tree(source.resolve() / "engine").role_units(None, "worker") if u not in others]
+    all_recipes = [r.module for r in _installed_recipes(workspace=source)]
+    others = frozenset().union(*(getattr(r, "WORKER_ONLY", frozenset()) for r in all_recipes if r.NAME != recipe.NAME))
+    excluded = others.difference(getattr(recipe, "WORKER_ONLY", frozenset()))
+    return [u for u in read_tree(source.resolve() / "engine").role_units(None, "worker") if u not in excluded]
+
+
+def _ensure_source_workspace(
+    args: argparse.Namespace,
+    *,
+    requested_packages: list[str],
+    run: Path,
+    device: str = "cpu",
+) -> Path:
+    """Resolve the engine ``--source`` directory.
+
+    If ``--workspace`` is given (or ``--source`` already contains an assembled ``rsinfer.lock.toml``
+    or custom ``engine/``), return it directly. When running directly against a repo containing
+    ``packages/``, automatically resolve and assemble ``<run>/workspace/engine/``.
+    """
+    ws_opt: Path | None = getattr(args, "workspace", None)
+    if ws_opt is not None:
+        ws = ws_opt.resolve()
+        if not (ws / "engine" / "framework.toml").is_file():
+            raise SystemExit(
+                f"workspace {ws} is not initialized: run `rsinfer pkg init --workspace {ws}` "
+                f"and `rsinfer pkg install ... --workspace {ws}`"
+            )
+        return ws
+
+    src = Path(args.source).resolve()
+    if read_lockfile(src) is not None or (src != REPO and (src / "engine").is_dir()):
+        return src
+
+    profile = probe_environment(device=device)
+    reg = discover_packages(default_registry_roots(REPO))
+    res = resolve_packages(requested_packages, reg, profile, include_recommends=True)
+    if not res.ok:
+        raise SystemExit(
+            "failed to assemble workspace from configured registries: "
+            + "; ".join(res.errors)
+            + "\nRun `rsinfer pkg install <model-package> --workspace ./ws` and pass `--workspace ./ws`."
+        )
+    assembled = run / "workspace"
+    assemble_workspace(assembled, REPO, res.packages, profile, mode="symlink", requested=requested_packages)
+    return assembled
 
 
 # ------------------------------------------------------------------ the run directory
@@ -236,9 +296,20 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
 
     model = Path(args.model).resolve()
     cfg = read_config(model)
-    recipe = recipe_for(cfg)
+    run = args.run.resolve()
+    run.mkdir(parents=True, exist_ok=True)
+    ws_opt: Path | None = getattr(args, "workspace", None)
+    recipe_ws = ws_opt.resolve() if ws_opt is not None else (
+        args.source.resolve() if read_lockfile(args.source) is not None else None
+    )
+    recipe_entry = recipe_for(cfg, workspace=recipe_ws)
+    recipe = recipe_entry.module
+    requested_pkgs = [recipe_entry.package_name]
+    source = _ensure_source_workspace(args, requested_packages=requested_pkgs, run=run, device=args.device)
+    args.source = source
+    _add_package_units_to_sys_path(source)
     args.page_size = args.page_size or recipe.PAGE_SIZE
-    workers = worker_units(args.source, recipe)
+    workers = worker_units(source, recipe)
     if args.layers:
         cfg = cut(cfg, args.layers)
     weights = "" if args.dummy else str((args.weights or model).resolve())
@@ -246,8 +317,6 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
         print(f"no *.safetensors in {weights}: dummy weights", file=sys.stderr)
         weights = ""
     args.dummy = not weights
-    run = args.run.resolve()
-    run.mkdir(parents=True, exist_ok=True)
     cuda = args.device == "cuda"
     host = HostId(HOST)
     graphs = cuda and args.cuda_graph != "off"
@@ -351,10 +420,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
     log = None
     if args.detach:
         log = open(run / "engine.log", "ab")  # noqa: SIM115 - the engine writes to it after this command left
-        proc = subprocess.Popen(command, env=env(), start_new_session=True, stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen(command, env=env(args.source), start_new_session=True, stdin=subprocess.DEVNULL,
                                 stdout=log, stderr=log)
     else:
-        proc = subprocess.Popen(command, env=env(), start_new_session=True, preexec_fn=_stop_with_parent)
+        proc = subprocess.Popen(command, env=env(args.source), start_new_session=True, preexec_fn=_stop_with_parent)
         signal.signal(signal.SIGINT, lambda *_: proc.send_signal(signal.SIGTERM))
         signal.signal(signal.SIGTERM, lambda *_: proc.send_signal(signal.SIGTERM))
     url = f"http://{reachable(args.host)}:{args.port}"
@@ -506,7 +575,10 @@ def changed_topology(run: Path, rest: list[str]) -> tuple[Path | None, Path | No
     commits = rest[0] == "apply" and not given.dry_run
     if given.topology is not None:
         return None, given.topology.resolve(), commits
-    recipe = next((r for r in RECIPES if r.NAME == engine_record(run).get("recipe")), None)
+    recipe_name = engine_record(run).get("recipe")
+    recipe = next((r.module for r in _installed_recipes(given.source) if r.module.NAME == recipe_name), None)
+    if recipe is None:
+        recipe = next((r.module for r in _installed_recipes() if r.module.NAME == recipe_name), None)
     topology = running_topology(run) if recipe is not None and given.source is not None else None
     if topology is None or recipe is None or given.source is None or not (given.source / "engine").is_dir():
         return None, None, False
@@ -565,7 +637,8 @@ def _target(args: argparse.Namespace) -> tuple[str, str]:
             with urllib.request.urlopen(url.rstrip("/") + "/v1/models", timeout=10) as r:
                 name = json.loads(r.read())["data"][0]["id"]
         except (urllib.error.URLError, OSError, KeyError, IndexError):
-            name = qwen38.SERVED_NAME
+            installed = _installed_recipes()
+            name = installed[0].module.SERVED_NAME if installed else "default"
     return url.rstrip("/"), str(name)
 
 
@@ -601,7 +674,9 @@ def cmd_chat(args: argparse.Namespace, completion: bool) -> int:
 
 
 def cmd_checkpoint(args: argparse.Namespace) -> int:
-    return recipe_for(read_config(args.config.resolve())).checkpoint(args)
+    ws: Path | None = getattr(args, "workspace", None)
+    _add_package_units_to_sys_path(ws if ws is not None else REPO)
+    return recipe_for(read_config(args.config.resolve()), workspace=ws).module.checkpoint(args)
 
 
 # ------------------------------------------------------------------ the command line
@@ -611,7 +686,7 @@ def _run_option(p: argparse.ArgumentParser) -> None:
     p.add_argument("--run", type=Path, default=DEFAULT_RUN, help=f"the engine's run directory (default {DEFAULT_RUN})")
 
 
-def _serve_options(s: argparse.ArgumentParser) -> None:
+def _serve_options(s: argparse.ArgumentParser, *, workspace: Path | None = None) -> None:
     s.add_argument("model", nargs="?", help="Hugging Face model directory (config.json, tokenizer, *.safetensors)")
     s.add_argument("--model", dest="model_option", help=argparse.SUPPRESS)
     m = s.add_argument_group("model")
@@ -622,8 +697,8 @@ def _serve_options(s: argparse.ArgumentParser) -> None:
     m.add_argument("--dtype", choices=("bf16", "f32"), default="bf16")
     m.add_argument("--served-model-name", "--name", dest="served_model_name",
                    help="the model name the frontend answers with (default: the recipe's)")
-    for recipe in RECIPES:
-        recipe.add_arguments(s.add_argument_group(f"{recipe.NAME} models"))
+    for entry in _installed_recipes(workspace):
+        entry.module.add_arguments(s.add_argument_group(f"{entry.module.NAME} models"))
     d = s.add_argument_group("device and memory")
     d.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     d.add_argument("--gpu", type=int, help="the worker's CUDA device, by physical index (default: the first of "
@@ -673,6 +748,8 @@ def _serve_options(s: argparse.ArgumentParser) -> None:
                         "engine's code (default: this machine only)")
     e.add_argument("--port", type=int, default=8000)
     _run_option(s)
+    e.add_argument("--workspace", "-w", type=Path, default=None,
+                   help="installed RSInfer package workspace (created by `rsinfer pkg install`)")
     e.add_argument("--source", type=Path, default=REPO, help="workspace whose engine/ the engine starts from "
                    "(default: this repo); change it and apply it with control apply --source, without a restart")
     e.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
@@ -691,11 +768,26 @@ def _engine_target(p: argparse.ArgumentParser) -> None:
     p.add_argument("--control", help="the control address (default: the run directory's engine's)")
 
 
-def parser() -> argparse.ArgumentParser:
+def _extract_workspace_from_argv(argv: list[str]) -> Path | None:
+    """Pre-scan argv for ``--workspace`` / ``-w`` / ``--source`` so model recipes load before full parsing."""
+    for flag in ("--workspace", "-w", "--source"):
+        for i, tok in enumerate(argv):
+            if tok == flag and i + 1 < len(argv):
+                p = Path(argv[i + 1])
+                if read_lockfile(p) is not None:
+                    return p
+            elif tok.startswith(f"{flag}="):
+                p = Path(tok.split("=", 1)[1])
+                if read_lockfile(p) is not None:
+                    return p
+    return None
+
+
+def parser(*, workspace: Path | None = None) -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="rsinfer", description="Run this engine on one machine, and change it while "
                                  "it runs. Every command finds its engine through a run directory (--run).")
     sub = ap.add_subparsers(dest="command", required=True, metavar="COMMAND")
-    _serve_options(sub.add_parser("serve", help="start an engine for a model"))
+    _serve_options(sub.add_parser("serve", help="start an engine for a model"), workspace=workspace)
     st = sub.add_parser("status", help="whether the run directory's engine runs, and how it is")
     _run_option(st)
     st.add_argument("--json", action="store_true", help="also the control plane's whole status")
@@ -726,6 +818,8 @@ def parser() -> argparse.ArgumentParser:
         p.add_argument("--temperature", type=float, default=0.0)
         p.add_argument("--timeout", type=int, default=3600)
     k = sub.add_parser("checkpoint", help="random weights in a model's checkpoint layout, for tests")
+    k.add_argument("--workspace", "-w", type=Path, default=None,
+                   help="installed RSInfer package workspace supplying the model recipe")
     k.add_argument("--config", required=True, type=Path, help="directory with the config.json to follow")
     k.add_argument("--layers", type=int, default=0)
     k.add_argument("--out", required=True, type=Path)
@@ -733,6 +827,7 @@ def parser() -> argparse.ArgumentParser:
     k.add_argument("--dtype", choices=("bf16", "f32"), default="bf16")
     k.add_argument("--device", choices=("cuda", "cpu"), default="cuda", help="where to initialize")
     k.add_argument("--seed", type=int, default=0)
+    register_pkg_subparser(sub, REPO)
     return ap
 
 
@@ -755,7 +850,9 @@ def _hoist(argv: list[str]) -> list[str]:
 
 
 def main(argv: list[str]) -> int:
-    args = parser().parse_args(_hoist(argv))
+    hoisted = _hoist(argv)
+    ws = _extract_workspace_from_argv(hoisted)
+    args = parser(workspace=ws).parse_args(hoisted)
     match args.command:
         case "serve":
             return cmd_serve(args)
@@ -771,6 +868,8 @@ def main(argv: list[str]) -> int:
             return cmd_chat(args, args.command == "complete")
         case "checkpoint":
             return cmd_checkpoint(args)
+        case "pkg":
+            return int(args.func(args))
         case _:
             raise AssertionError(args.command)
 

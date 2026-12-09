@@ -1,0 +1,14 @@
+[unit]
+id = "schedfix.compose"
+kind = "logic"
+process = ["sched"]
+entry = "schedfix.compose.unit:Unit"
+
+[provides]
+services = ["policy.compose@1"]
+
+[capabilities]
+accept_config = true
+
+[config]
+"policy.min_chunk_tokens" = { type = "int", default = 0, binding = "live", doc = "Minimum leftover budget to start a chunked prefill" }

@@ -312,7 +312,7 @@ def test_after_a_failure_a_reload_of_the_scheduler_serves_again() -> None:
 
 
 def test_a_policy_decision_out_of_bounds_is_refused_and_reported() -> None:
-    units = specs(skip=["policies.prefill_first"], extra=[
+    units = specs(skip=["schedfix.compose"], extra=[
         spec("schedtest.compose", "tests.units.scheduler.support:SwitchableCompose",
              provides=["policy.compose@1"], process=["sched"])])
     with bed(units=units) as b:

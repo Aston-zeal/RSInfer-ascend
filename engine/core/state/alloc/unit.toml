@@ -15,10 +15,11 @@ optional = ["proc.streams@1"]
 drain_on_reload = true
 
 [reads]
-config = ["state.kv.page_size", "spec.algorithm", "spec.num_draft_tokens", "sched.domains", "sched.workers",
+config = ["spec.algorithm", "spec.num_draft_tokens", "sched.domains", "sched.workers",
           "hicache.capacity_bytes", "hicache.storage", "hicache.namespace"]
 
 [config]
+"state.kv.page_size" = { type = "int", default = 16, binding = "startup", doc = "Tokens per KV page (SGLang's page_size)" }
 "alloc.states" = { type = "list", default = [], binding = "startup", doc = "The model's StateDecl records, as the worker's storage units get them: request pages and request slots." }
 "alloc.radix_cache" = { type = "bool", default = true, binding = "startup", doc = "Share complete KV pages with matching GDN or DS sliding-window state checkpoints; false disables prefix reuse." }
 "alloc.mamba_track_interval" = { type = "int", default = 256, binding = "startup", doc = "SGLang's --mamba-track-interval: a decoding request keeps its slot state for the prefix cache every this many tokens (rounded to the checkpoint grid)." }
