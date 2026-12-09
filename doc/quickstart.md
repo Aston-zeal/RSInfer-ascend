@@ -1,94 +1,112 @@
-# RSInfer quickstart and live updates
+# RSInfer Quickstart, Packages, and Live Updates
 
 [English](quickstart.md) | [简体中文](quickstart_zh.md)
 
-Start DeepSeek-V4.1-Flash (DS1017) on four SM100 GPUs with DP4/EP4, send a request, and change the running scheduler. For the general single-host CLI, including Qwen3.8, single-GPU serving, and CPU debugging, see the [deployment guide](../deploy/README.md) (Chinese).
+This guide walks through installing modular model/feature packages against a bare-core RSInfer checkout, starting an OpenAI-compatible serving engine, applying live configuration and unit-code changes without restarting, and exporting your RSI edits back into a versioned package. For full CLI details, see [deploy/README.md](../deploy/README.md) and [.claude/skills/rsinfer-packages/SKILL.md](../.claude/skills/rsinfer-packages/SKILL.md).
 
-## 1. Set up the environment
+## 1. Set up the environment and registry
 
-Activate a Python environment with PyTorch, DeepGEMM, FlashMLA, TileKernels, DeepSelect, and TileLang installed. Point the launcher at your checkpoint.
+Activate a Python 3.12+ environment (or run `uv sync --python 3.12 --extra cpu` / `--extra gpu`) and point RSInfer at a package registry:
 
 ```bash
 source /path/to/venv/bin/activate
-export RSINFER_MODEL=/path/to/DeepSeek-V4.1-Flash-1017
+
+# Configure the public static registry (or your own HTTP/local registry)
+./deploy/bin/rsinfer pkg config set-registry https://open-agent-infra.github.io/rsinfer-packages
+
+# Browse available model, kernel, state, layer, and feature packages
+./deploy/bin/rsinfer pkg search
+./deploy/bin/rsinfer pkg info qwen38
 ```
 
-- Alternatively, pass `--python /path/to/python` and `--model /path/to/DeepSeek-V4.1-Flash-1017` explicitly where needed.
-- The launcher and benchmark scripts check `torch.version.cuda`, look for a matching CUDA toolkit and `nvcc`, and add the `nvidia.cu13` headers to `CPATH`. To supply your own toolchain environment, pass `--cuda-env <script.sh>`.
+`./deploy/bin/rsinfer` automatically uses `RSINFER_PYTHON`, active `$VIRTUAL_ENV`/`$CONDA_PREFIX`, repo `.venv`, or `uv` (or invoke `python deploy/rsinfer.py` directly).
 
-## 2. Start serving and send a request
+## 2. Install packages into a workspace and verify
+
+Install a model package (and optional features such as `hicache`) into a workspace directory. Pass `--mode copy` if you plan to edit unit code in place for RSI; omit it for fast read-only symlinks.
 
 ```bash
-# Start in the background on GPUs 0–3. Defaults: port 8000, run directory run/rsinfer.
-# The command returns when ready. Loading weights and capturing graphs typically takes 2–3 minutes.
-./deploy/serve_ds1017.sh serve --gpus 0,1,2,3
+# Single-GPU Qwen3.8 + HiCache (recommended GPU kernels installed automatically)
+./deploy/bin/rsinfer pkg install qwen38 hicache -w ./ws-qwen --mode copy
 
-# Show the processes, HTTP and control endpoints, system identity, and health.
-./deploy/serve_ds1017.sh status
+# Or CPU-only / reference-only (skip recommended GPU kernel packages):
+# ./deploy/bin/rsinfer pkg install qwen38 -w ./ws-qwen-cpu --no-recommends --mode copy
 
-# Stream a chat or completion using the URL and model name in run/rsinfer/engine.json.
-./deploy/serve_ds1017.sh chat "Explain live updates in an inference engine in three sentences." --max-tokens 128
-./deploy/serve_ds1017.sh complete "The capital of France is" --max-tokens 32
+# Or 4xSM100 DeepSeek-V4.1-Flash (DS1017):
+# ./deploy/bin/rsinfer pkg install ds1017 -w ./ws-ds --mode copy
+
+# Run Gate 0-2 checks (layout, static unit manifest/import checks, pyright)
+./deploy/bin/rsinfer pkg verify -w ./ws-qwen --pyright
 ```
 
-You can also use the OpenAI-compatible HTTP API. Check the served name with `/v1/models`. The DS1017 recipe defaults to `DeepSeek-V4.1-Flash`. To override it at startup, pass `-- --served-model-name <NAME>`.
+## 3. Start serving and send requests
+
+```bash
+# Start in the background on GPU 0 (defaults: port 8000, run directory run/rsinfer)
+./deploy/bin/rsinfer serve /path/to/Qwen3.8-27B \
+  --workspace ./ws-qwen \
+  --cuda-graph auto \
+  --hicache-size 2 \
+  --detach
+
+# Or for 4xSM100 DS1017 (DP4/EP4):
+# ./deploy/bin/rsinfer serve /path/to/DeepSeek-V4.1-Flash-1017 \
+#   --workspace ./ws-ds --gpus 0,1,2,3 --cuda-graph auto --detach
+
+# Show processes, HTTP and control endpoints, system identity, and /health
+./deploy/bin/rsinfer status
+
+# Stream a chat or completion request
+./deploy/bin/rsinfer chat "Explain live updates in an inference engine in three sentences." --max-tokens 128
+./deploy/bin/rsinfer complete "The capital of France is" --max-tokens 32
+```
+
+You can also use the OpenAI-compatible HTTP API (`/v1/models`, `/v1/chat/completions`, `/v1/completions`):
 
 ```bash
 curl -s http://127.0.0.1:8000/v1/models
 
 curl -s http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"DeepSeek-V4.1-Flash","messages":[{"role":"user","content":"1+1=?"}],"max_tokens":32,"temperature":0}'
+  -d '{"model":"Qwen3.8-27B","messages":[{"role":"user","content":"17 * 23 = ?"}],"max_tokens":32,"temperature":0}'
 ```
 
-Use `--foreground` to stay attached until Ctrl-C, or `--dry-run` to print the topology, configuration, and launch command. Other options include `--port <PORT>`, `--run <RUN_DIR>`, and `--mem-fraction <F>` (default `0.80`). See `./deploy/serve_ds1017.sh --help` for the full list.
-
-## 3. Update the running engine
-
-RSInfer manages code and state as units. For each edit the control plane determines which units must reload. The configuration and scheduler changes below preserve the loaded weights and KV/SWA state.
-
-### 3.1 Inspect the topology and change history
+To generate a small synthetic checkpoint for CPU or unit testing without real weights:
 
 ```bash
-# Show the current process and unit versions.
-./deploy/serve_ds1017.sh control status
-
-# Each committed change has its own system identity.
-./deploy/serve_ds1017.sh control logs
-
-# Page through the full process and unit inventory.
-./deploy/serve_ds1017.sh control introspect | less
-# Or save the JSON for later inspection with jq.
-./deploy/serve_ds1017.sh control introspect > /tmp/introspect.json
+./deploy/bin/rsinfer checkpoint --workspace ./ws-qwen --config /path/to/config-dir --layers 2 --out ./rand-ckpt --device cpu
 ```
 
-The introspection JSON can be large. Piping it to `head` may print `BrokenPipeError` when the reader exits early. Use `less`, redirect to a file, or select fields with `jq`.
+## 4. Update the running engine live (`control apply`)
 
-### 3.2 Change a live configuration key
+RSInfer manages code and state as units. When you edit config or code inside `./ws-qwen/engine/`, the control plane derives the minimal safe reload set and keeps GPU weights and KV caches resident.
 
-Preview the change to `sched.overlap`, apply it, and restore the original setting. This key can change without reloading weights or recapturing CUDA graphs.
+### 4.1 Inspect topology and change history
 
 ```bash
-# Inspect the affected keys and units.
-./deploy/serve_ds1017.sh control apply --config '{"sched.overlap": false}' --dry-run
-
-# Apply the change.
-./deploy/serve_ds1017.sh control apply --config '{"sched.overlap": false}' --intent "disable overlap"
-
-# Restore overlap.
-./deploy/serve_ds1017.sh control apply --config '{"sched.overlap": true}' --intent "restore overlap"
+./deploy/bin/rsinfer control status
+./deploy/bin/rsinfer control logs
+./deploy/bin/rsinfer control introspect | less
 ```
 
-### 3.3 Reload scheduler code and check its logs
+### 4.2 Toggle a live configuration key
 
-The [FCFS scheduling policy](../engine/policies/fcfs/unit.py) runs in `sched-0`. Reloading it takes seconds. The four GPU workers keep their weights and captured graphs. Start this example with a clean copy of the policy file so the revert in step 4 restores it.
+```bash
+./deploy/bin/rsinfer control apply --config '{"sched.overlap": false}' --dry-run
+./deploy/bin/rsinfer control apply --config '{"sched.overlap": false}' --intent "disable overlap"
+./deploy/bin/rsinfer control apply --config '{"sched.overlap": true}' --intent "restore overlap"
+```
 
-**1. Log a call to `Fcfs.order` on stderr.**
+### 4.3 Live-reload scheduler policy code and inspect logs
+
+The FCFS scheduling policy (`./ws-qwen/engine/policies/fcfs/unit.py`) runs in `sched-0`. Reloading it takes ~1–2 seconds without touching worker weights or CUDA graphs.
+
+**1. Add a stderr log line to `Fcfs.order` in `./ws-qwen`:**
 
 ```bash
 python - <<'PY'
 from pathlib import Path
-p = Path("engine/policies/fcfs/unit.py")
+p = Path("ws-qwen/engine/policies/fcfs/unit.py")
 s = p.read_text()
 s = s.replace(
     "class Fcfs:\n    def order(self, waiting: Sequence[Candidate]) -> list[int]:\n",
@@ -100,77 +118,51 @@ p.write_text(s)
 PY
 ```
 
-**2. Check the source, preview the plan, and apply it.**
+**2. Check, preview the plan, and apply:**
 
 ```bash
-# Check the workspace source and unit manifests.
-./deploy/serve_ds1017.sh control check --source .
-
-# The plan should reload policies.fcfs on sched-0.
-./deploy/serve_ds1017.sh control apply --source . --dry-run
-
-# Apply the change to the running engine.
-./deploy/serve_ds1017.sh control apply --source . --intent "demo fcfs hot reload"
+./deploy/bin/rsinfer control check --source ./ws-qwen
+./deploy/bin/rsinfer control apply --source ./ws-qwen --dry-run
+./deploy/bin/rsinfer control apply --source ./ws-qwen --intent "demo fcfs hot reload"
 ```
 
-**3. Send a request and inspect the scheduler log.**
+**3. Send a request and verify the scheduler log:**
 
-Each process writes stdout and stderr to `<run>/host-a/snapshots/.run/<role>-<index>-<seq>/log`. Examples include `frontend-0-0/log`, `sched-0-1/log`, and `worker-0-2/log` through `worker-3-5/log`.
+Per-process logs live at `<run>/host-a/snapshots/.run/<role>-<index>-<seq>/log`:
 
 ```bash
-./deploy/serve_ds1017.sh chat "Hello!" --max-tokens 16
+./deploy/bin/rsinfer chat "Hello!" --max-tokens 16
 grep "hot-reload-demo" run/rsinfer/host-a/snapshots/.run/sched-0-*/log | tail -n 5
 ```
 
-A line such as `[hot-reload-demo] ordering 1 req(s)` confirms the running scheduler executed the new code.
-
-**4. Restore the policy file and apply it to the running engine.**
+**4. Inspect modified packages, export a new package, or revert cleanly:**
 
 ```bash
-git checkout -- engine/policies/fcfs/unit.py
-./deploy/serve_ds1017.sh control apply --source . --intent "revert demo"
+# Inspect which installed package(s) were edited inside ./ws-qwen
+./deploy/bin/rsinfer pkg status -w ./ws-qwen
+
+# Export your modified package as a standalone versioned package ready for `pkg publish`
+./deploy/bin/rsinfer pkg export policy-fcfs -w ./ws-qwen -o ./dist/policy-fcfs-v2 --version 0.2.0
+
+# Or discard local workspace edits back to the locked package versions and live-apply:
+./deploy/bin/rsinfer pkg sync -w ./ws-qwen --force-overwrite
+./deploy/bin/rsinfer control apply --source ./ws-qwen --intent "revert demo"
 ```
 
-### 3.4 In-flight requests and the framework boundary
+### 4.4 In-flight requests and the framework boundary
 
-- With requests in flight, the engine normally declines `apply` unless the edit only touches live configuration keys. To proceed:
-  - `--wait-empty [SECONDS]` pauses admission and waits for outstanding requests to finish.
-  - `--force` aborts outstanding requests and applies the update immediately.
-- A change to a framework module listed in [engine/framework.toml](../engine/framework.toml) returns `escalate.restart_engine` and requires a restart. The scheduler, policies, frontend, models, layers, kernels, and state units have their own reload rules. The [RSInfer development skill](../.claude/skills/rsinfer/SKILL.md) (Chinese) covers these rules and troubleshooting.
+- With requests in flight, `apply` declines non-live edits by default. Pass `--wait-empty [SECONDS]` to drain gracefully, or `--force` to abort active requests immediately.
+- Edits to framework-core modules listed in [engine/framework.toml](../engine/framework.toml) return `escalate.restart_engine` and require a restart; all serving units (scheduler, policies, frontend, models, layers, kernels, state units) hot-reload without restarting.
 
-## 4. Release GPU memory, wake the engine, or stop it
-
-Use `sleep` to free the GPUs for other work while keeping the control plane available.
+## 5. Sleep, wake, or stop the engine
 
 ```bash
-# Drain requests and release weights and state pools. New requests receive HTTP 400.
-./deploy/serve_ds1017.sh sleep --wait-empty
-nvidia-smi
+# Release GPU memory while keeping the control plane alive
+./deploy/bin/rsinfer sleep --wait-empty
 
-# Reload checkpoint weights, rebuild state pools and graphs, and resume serving.
-./deploy/serve_ds1017.sh wake
+# Reload weights, rebuild state pools/graphs, and resume serving
+./deploy/bin/rsinfer wake
 
-# Stop the engine and its processes.
-./deploy/serve_ds1017.sh stop
+# Stop all engine processes
+./deploy/bin/rsinfer stop
 ```
-
-## 5. Run the DS1017 and AgentX benchmarks
-
-Stop the service to free GPUs 0–3, or select four other available GPUs, for example `--gpus 4,5,6,7`. Benchmark probes run in a staged copy under `.runs/`. Successful default runs clean up the staging directory.
-
-```bash
-# One prefill point at 64K tokens/GPU. Omit the budget to sweep 4K–64K.
-./tests/gpu/ds1017_bench/run_rsinfer_official.sh prefill --gpus 0,1,2,3 65536
-
-# One decode point at 256 requests/GPU. Omit the concurrency to sweep 4–256.
-./tests/gpu/ds1017_bench/run_rsinfer_official.sh decode --gpus 0,1,2,3 256
-
-# The replay suite prefix identifies a .json file and its .i32 token file.
-./tests/gpu/ds1017_bench/run_agentx.sh run-rsinfer --gpus 0,1,2,3 /path/to/agentx_eval 32
-```
-
-- See the [benchmark guide](../tests/gpu/ds1017_bench/README.md) for options, result fields, and dataset preparation.
-- Choose the branch for your workload:
-  - `master` runs the baseline.
-  - [`optimized-deepinfer`](https://github.com/open-agent-infra/RSInfer/blob/87567b2e2960b3017bbcb5f5cbed9b9778a318ee/tests/gpu/ds1017_bench/README.md) supplies AKA prefill kernels and the `--aka-profile` and `--aka-warmup` options.
-  - [`exp/agentx-opt`](https://github.com/open-agent-infra/RSInfer/blob/9f321de350336549fb594ee127937c3cc443c796/tests/gpu/ds1017_bench/README.md) contains scheduling and decode optimizations for concurrent AgentX traffic.

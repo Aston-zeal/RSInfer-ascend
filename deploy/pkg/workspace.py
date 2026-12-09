@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import tempfile
 import threading
 import tomllib
@@ -33,7 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from . import LOCKFILE_NAME, RSINFER_CORE_VERSION
+from . import LOCKFILE_NAME, PACKAGE_FILE, RSINFER_CORE_VERSION
 from .env import TargetProfile
 from .manifest import PackageManifest, discover_packages, load_package
 
@@ -43,6 +44,8 @@ _META_DIR = ".rsinfer"
 _MANAGED_FILE = "managed-files.json"
 _PACKAGES_SUBDIR = "packages"
 _LOCK_FILENAME = ".rsinfer.lock"
+_RESERVED_CORE_PREFIXES = ("core/", "unit/")
+_RESERVED_CORE_FILES = frozenset({"framework.toml"})
 
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[Path, threading.RLock] = {}
@@ -51,7 +54,12 @@ _PROCESS_LOCK_DEPTH: dict[Path, int] = {}
 
 @contextmanager
 def workspace_lock(workspace: Path) -> Generator[None]:
-    """Serialize all mutations to ``workspace`` across threads and processes (re-entrant)."""
+    """Serialize all mutations to ``workspace`` across threads and processes (re-entrant).
+
+    If ``workspace`` did not exist before acquiring the lock and remains uninitialized
+    (no ``rsinfer.lock.toml`` and no ``engine/``) when releasing, cleans up the empty
+    directory and ``.rsinfer.lock`` so failed installs leave no stray artifacts on disk.
+    """
     ws = workspace.resolve()
     with _THREAD_LOCKS_GUARD:
         tlock = _THREAD_LOCKS.setdefault(ws, threading.RLock())
@@ -64,6 +72,7 @@ def workspace_lock(workspace: Path) -> Generator[None]:
             finally:
                 _PROCESS_LOCK_DEPTH[ws] = depth
             return
+        existed_before = ws.exists()
         ws.mkdir(parents=True, exist_ok=True)
         lock_file = ws / _LOCK_FILENAME
         fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o644)
@@ -77,6 +86,12 @@ def workspace_lock(workspace: Path) -> Generator[None]:
                 fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
+            if not existed_before and not (ws / LOCKFILE_NAME).exists() and not (ws / "engine").exists():
+                try:
+                    lock_file.unlink(missing_ok=True)
+                    ws.rmdir()
+                except OSError:
+                    pass
 
 
 class WorkspaceError(ValueError):
@@ -187,6 +202,17 @@ def _validate_no_overlap(ws: Path, repo: Path, packages: Sequence[PackageManifes
                 )
 
 
+def _ensure_owner_writable(path: Path) -> None:
+    try:
+        st = path.stat().st_mode
+        if path.is_dir():
+            path.chmod(st | stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
+        else:
+            path.chmod(st | stat.S_IWUSR)
+    except OSError:
+        pass
+
+
 def _overlay_tree(
     src_root: Path,
     dst_root: Path,
@@ -207,6 +233,12 @@ def _overlay_tree(
                 continue
             src_file = Path(dirpath) / fname
             rel_posix = (rel_dir / fname).as_posix()
+            if owner_label != "rsinfer-core" and (
+                rel_posix in _RESERVED_CORE_FILES or rel_posix.startswith(_RESERVED_CORE_PREFIXES)
+            ):
+                raise WorkspaceError(
+                    f"package {owner_label!r} is forbidden from writing into reserved core path engine/{rel_posix}"
+                )
             if rel_posix in file_owners:
                 raise WorkspaceError(
                     f"file collision at engine/{rel_posix}: provided by both "
@@ -218,6 +250,7 @@ def _overlay_tree(
                 os.symlink(src_file.resolve(), dst_file)
             else:
                 shutil.copy2(src_file, dst_file)
+                _ensure_owner_writable(dst_file)
             managed[rel_posix] = {"owner": owner_label, "sha256": _sha256_file(src_file)}
 
 
@@ -429,6 +462,12 @@ def _copy_package_bundle(pkg: PackageManifest, dst_dir: Path, *, packages_root: 
         resolved_dst,
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store", "._*"),
     )
+    _ensure_owner_writable(resolved_dst)
+    for dirpath, dirnames, filenames in os.walk(resolved_dst):
+        for d in dirnames:
+            _ensure_owner_writable(Path(dirpath) / d)
+        for f in filenames:
+            _ensure_owner_writable(Path(dirpath) / f)
 
 
 def _write_lockfile(
@@ -530,10 +569,19 @@ def _resolve_lock_path(ws: Path, raw: str) -> Path:
 def read_lockfile_path(lock_path: Path) -> Lockfile:
     """Parse any ``rsinfer.lock.toml`` file into a :class:`Lockfile`."""
     lp = lock_path.resolve()
+    if not lp.is_file():
+        raise WorkspaceError(f"lockfile not found: {lock_path}")
     ws = lp.parent
-    raw = tomllib.loads(lp.read_text(encoding="utf-8"))
+    try:
+        raw = tomllib.loads(lp.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        raise WorkspaceError(f"{lp}: corrupt lockfile TOML: {exc}") from exc
+    except OSError as exc:
+        raise WorkspaceError(f"{lp}: cannot read lockfile: {exc}") from exc
     ws_sec = raw.get("workspace") or {}
     prof = raw.get("profile") or {}
+    if not isinstance(ws_sec, dict) or not isinstance(prof, dict):
+        raise WorkspaceError(f"{lp}: [workspace] and [profile] must be tables")
     profile = TargetProfile(
         rsinfer_version=str(prof.get("rsinfer_version", RSINFER_CORE_VERSION)),
         python_version=str(prof.get("python_version", "")),
@@ -544,7 +592,11 @@ def read_lockfile_path(lock_path: Path) -> Lockfile:
         runtimes=frozenset(str(x) for x in prof.get("runtimes", ())),
     )
     pkgs: list[LockedPackage] = []
-    for entry in raw.get("packages") or []:
+    for idx, entry in enumerate(raw.get("packages") or []):
+        if not isinstance(entry, dict):
+            raise WorkspaceError(f"{lp}: packages[{idx}] must be a table")
+        if "name" not in entry or "version" not in entry:
+            raise WorkspaceError(f"{lp}: packages[{idx}] missing required 'name' or 'version' field")
         recipe_raw = str(entry.get("recipe", "")).strip()
         src_raw = str(entry.get("source_root", "")).strip()
         pkgs.append(
@@ -671,6 +723,7 @@ def assemble_workspace(
     validator: Callable[[Path], Any] | None = None,
     preserve_from: Path | None = None,
     allow_multiple_models: bool = False,
+    preserve_local: bool = True,
 ) -> Lockfile:
     """Transactionally assemble ``<workspace>/engine/`` from core ``engine/`` + ``packages``.
 
@@ -689,7 +742,12 @@ def assemble_workspace(
     _validate_no_overlap(ws, repo, packages)
 
     with workspace_lock(ws):
-        lock_prev = read_lockfile(src_ws)
+        try:
+            lock_prev = read_lockfile(src_ws)
+        except WorkspaceError:
+            if not force_overwrite:
+                raise
+            lock_prev = None
         prev_sources: dict[str, Path] = {}
         prev_locked_map: dict[str, LockedPackage] = {}
         if lock_prev is not None:
@@ -751,7 +809,8 @@ def assemble_workspace(
                         rel_recipe = f"{rel_pkg_dir}/{eff_pkg.entry.recipe}"
                     embedded_roots[eff_pkg.name] = (rel_pkg_dir, rel_recipe)
             _ensure_namespace_inits(staging_engine, managed)
-            _preserve_local_changes(src_ws, repo, staging_engine, managed, force_overwrite=force_overwrite)
+            if preserve_local:
+                _preserve_local_changes(src_ws, repo, staging_engine, managed, force_overwrite=force_overwrite)
 
             (staging_meta / _MANAGED_FILE).write_text(
                 json.dumps(managed, indent=2, sort_keys=True) + "\n",
@@ -767,7 +826,7 @@ def assemble_workspace(
                 embedded_roots=embedded_roots or None,
                 origin_sources=origin_sources,
                 prev_locked=prev_locked_map,
-                allow_multiple_models=allow_multiple_models or bool(lock_prev and lock_prev.allow_multiple_models),
+                allow_multiple_models=allow_multiple_models,
             )
 
             if validator is not None:
@@ -870,3 +929,163 @@ def lockfile_dict(lock: Lockfile) -> dict[str, Any]:
             for p in lock.packages
         ],
     }
+
+
+@dataclass(frozen=True)
+class WorkspaceStatus:
+    """Summary of local modifications inside an assembled workspace compared to its lockfile baseline."""
+
+    workspace: Path
+    lock: Lockfile
+    modified_by_owner: dict[str, tuple[str, ...]]
+    deleted_by_owner: dict[str, tuple[str, ...]]
+    untracked_files: tuple[str, ...]
+
+    @property
+    def dirty(self) -> bool:
+        return bool(self.modified_by_owner or self.deleted_by_owner or self.untracked_files)
+
+    def modified_packages(self) -> frozenset[str]:
+        pkg_names = {p.name for p in self.lock.packages}
+        out = {o for o in self.modified_by_owner if o in pkg_names}
+        out.update(o for o in self.deleted_by_owner if o in pkg_names)
+        return frozenset(out)
+
+
+def workspace_status(workspace: Path) -> WorkspaceStatus:
+    """Inspect ``<workspace>/engine/`` against ``.rsinfer/managed-files.json``."""
+    ws = workspace.resolve()
+    lock = read_lockfile(ws)
+    if lock is None:
+        raise WorkspaceError(f"no {ws / LOCKFILE_NAME} found; run `rsinfer pkg init` or `rsinfer pkg install` first")
+    live_engine = ws / "engine"
+    prev_managed = _read_managed_files(ws)
+    current_files = _scan_existing_engine(live_engine)
+    mod: dict[str, list[str]] = {}
+    deleted: dict[str, list[str]] = {}
+    for rel, info in sorted(prev_managed.items()):
+        owner = info.get("owner", "")
+        cur_path = current_files.get(rel)
+        if cur_path is None:
+            deleted.setdefault(owner, []).append(rel)
+            continue
+        try:
+            cur_sha = _sha256_file(cur_path)
+        except OSError:
+            cur_sha = ""
+        if cur_sha != info.get("sha256", ""):
+            mod.setdefault(owner, []).append(rel)
+    untracked = tuple(sorted(rel for rel in current_files if rel not in prev_managed))
+    return WorkspaceStatus(
+        workspace=ws,
+        lock=lock,
+        modified_by_owner={k: tuple(v) for k, v in sorted(mod.items())},
+        deleted_by_owner={k: tuple(v) for k, v in sorted(deleted.items())},
+        untracked_files=untracked,
+    )
+
+
+@dataclass(frozen=True)
+class ExportSummary:
+    package: PackageManifest
+    out_dir: Path
+    exported_files: int
+    modified_files: tuple[str, ...]
+    added_files: tuple[str, ...]
+
+
+def export_package_from_workspace(
+    workspace: Path,
+    package_name: str,
+    out_dir: Path,
+    *,
+    version_override: str = "",
+    force: bool = False,
+) -> ExportSummary:
+    """Export an installed package (merging live RSI edits from ``<ws>/engine/``) into a publishable directory."""
+    from .registry import _rewrite_package_version_toml
+
+    ws = workspace.resolve()
+    status = workspace_status(ws)
+    lp = next((p for p in status.lock.packages if p.name == package_name), None)
+    if lp is None:
+        installed = sorted(p.name for p in status.lock.packages)
+        raise WorkspaceError(f"package {package_name!r} is not installed in {ws} (installed: {installed})")
+
+    src_root = lp.root if (lp.root / PACKAGE_FILE).is_file() else lp.source_root
+    if src_root is None or not (src_root / PACKAGE_FILE).is_file():
+        raise WorkspaceError(f"cannot locate base package metadata for {package_name!r} (expected at {lp.root})")
+    base_pkg = load_package(src_root)
+
+    dst = out_dir.resolve()
+    if dst == ws or dst.is_relative_to(ws / "engine") or ws.is_relative_to(dst):
+        raise WorkspaceError(f"export output directory {dst} must be separate from workspace {ws}")
+    if dst.exists():
+        if not force:
+            raise WorkspaceError(f"export directory {dst} already exists; pass --force to overwrite")
+        shutil.rmtree(dst)
+
+    shutil.copytree(
+        src_root,
+        dst,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store", "._*"),
+    )
+    _ensure_owner_writable(dst)
+    for dirpath, dirnames, filenames in os.walk(dst):
+        for d in dirnames:
+            _ensure_owner_writable(Path(dirpath) / d)
+        for f in filenames:
+            _ensure_owner_writable(Path(dirpath) / f)
+
+    # Overlay live files owned by package_name from <ws>/engine/ into dst/<units_root>/.
+    managed = _read_managed_files(ws)
+    live_engine = ws / "engine"
+    units_dst = dst / base_pkg.entry.units_root
+    owned_rels = sorted(rel for rel, info in managed.items() if info.get("owner") == package_name)
+    owned_dirs = {Path(rel).parent.as_posix() for rel in owned_rels if Path(rel).parent.as_posix() != "."}
+
+    if units_dst.exists():
+        shutil.rmtree(units_dst)
+    units_dst.mkdir(parents=True, exist_ok=True)
+
+    exported_count = 0
+    for rel in owned_rels:
+        live_file = live_engine / rel
+        if not live_file.is_file():
+            continue
+        target = units_dst / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(live_file, target)
+        _ensure_owner_writable(target)
+        exported_count += 1
+
+    # Also capture untracked files added inside the package's existing unit directories (e.g. new helper modules).
+    added: list[str] = []
+    for rel in status.untracked_files:
+        rel_p = Path(rel)
+        if any(
+            rel == d or rel.startswith(d + "/")
+            for d in owned_dirs
+        ):
+            live_file = live_engine / rel_p
+            if live_file.is_file():
+                target = units_dst / rel_p
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(live_file, target)
+                _ensure_owner_writable(target)
+                added.append(rel)
+                exported_count += 1
+
+    if version_override.strip():
+        manifest_file = dst / PACKAGE_FILE
+        patched = _rewrite_package_version_toml(manifest_file.read_text(encoding="utf-8"), version_override.strip())
+        manifest_file.write_text(patched, encoding="utf-8")
+
+    exported_pkg = load_package(dst)
+    return ExportSummary(
+        package=exported_pkg,
+        out_dir=dst,
+        exported_files=exported_count,
+        modified_files=status.modified_by_owner.get(package_name, ()),
+        added_files=tuple(added),
+    )

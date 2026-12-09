@@ -7,7 +7,7 @@ archives and emits a fully static directory tree compatible with :class:`deploy.
 - ``v1/packages/<name>/index.json`` — per-package index
 - ``v1/health`` — static health metadata
 - ``v1/artifacts/<name>/<version>/<filename>`` — packed tarballs (when not hosting externally)
-- ``artifacts/<filename>`` — flat copy of tarballs ready for ``gh release upload`` when ``artifact_base_url`` is set
+- ``release-assets/<filename>`` — flat copy of tarballs ready for ``gh release upload`` when ``artifact_base_url`` is set
 - ``index.html`` — single-page searchable static Web UI
 - ``.nojekyll`` — disables Jekyll processing on GitHub Pages
 """
@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import shutil
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -177,11 +178,36 @@ def build_static_registry(
     (out / ".nojekyll").write_text("", encoding="utf-8")
 
     grouped: dict[str, list[dict[str, Any]]] = {}
-    if merge_existing_index is not None and merge_existing_index.is_file():
-        existing = json.loads(merge_existing_index.read_text(encoding="utf-8"))
+    merge_base_dir: Path | None = None
+    if merge_existing_index is not None:
+        merge_path = merge_existing_index.resolve()
+        if not merge_path.is_file():
+            raise FileNotFoundError(f"merge index not found: {merge_existing_index}")
+        merge_base_dir = merge_path.parent.parent if merge_path.parent.name == "v1" else merge_path.parent
+        existing = json.loads(merge_path.read_text(encoding="utf-8"))
         for pkg_name, recs in (existing.get("packages") or {}).items():
             if isinstance(recs, list):
                 grouped[str(pkg_name)] = [dict(r) for r in recs if isinstance(r, dict)]
+
+    # Copy local relative artifacts referenced by merged releases when writing to a different --out directory.
+    if merge_base_dir is not None and merge_base_dir != out:
+        for recs in grouped.values():
+            for rec in recs:
+                art_path = str(rec.get("artifact_path") or "").strip()
+                if not art_path or art_path.lower().startswith(("http://", "https://")):
+                    continue
+                rel_art = art_path.lstrip("/")
+                src_art = (merge_base_dir / rel_art).resolve()
+                dst_art = (out / rel_art).resolve()
+                if not src_art.is_relative_to(merge_base_dir) or not dst_art.is_relative_to(out):
+                    continue
+                if not src_art.is_file():
+                    raise FileNotFoundError(
+                        f"merged release {rec.get('name')}@{rec.get('version')} references missing artifact {src_art}"
+                    )
+                if not dst_art.is_file():
+                    dst_art.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_art, dst_art)
 
     now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     written_artifacts: list[Path] = []
@@ -235,6 +261,15 @@ def build_static_registry(
             }
 
             bucket = grouped.setdefault(packed_pkg.name, [])
+            for prev in bucket:
+                if prev.get("version") == packed_pkg.version and prev.get("variant_key") == variant_key:
+                    prev_dig = str(prev.get("content_digest") or "")
+                    if prev_dig and prev_dig != content_digest:
+                        raise ValueError(
+                            f"immutable release conflict for {packed_pkg.name}@{packed_pkg.version} "
+                            f"[{variant_key}]: existing digest {prev_dig[:12]} != new {content_digest[:12]} "
+                            "(bump version before rebuilding with --merge-index)"
+                        )
             bucket[:] = [
                 r
                 for r in bucket

@@ -3,14 +3,16 @@
 When no exact-match package exists for the user's hardware/runtime (e.g. a package supports
 ``sm100`` and the user targets ``sm103``), copies the nearest package into an isolated workspace
 along with ``adapt_plan.json`` and ``ADAPT_PROMPT.md`` so an RSI coding agent can port it cleanly
-and validate against Gate 0-4.
+and validate against Gate 0-3.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import shutil
+import stat
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -60,6 +62,8 @@ def create_adapt_scaffold(
     registries: Sequence[Path | str] = (),
     no_recommends: bool = False,
     allow_multiple_models: bool = False,
+    no_builtin: bool = False,
+    offline: bool = False,
 ) -> AdaptScaffold:
     """Create a self-contained adaptation scaffold for porting ``pkg`` to ``profile``.
 
@@ -80,6 +84,13 @@ def create_adapt_scaffold(
         pkg_dst,
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "._*"),
     )
+    for dirpath, _, filenames in os.walk(pkg_dst):
+        for fname in filenames:
+            fp = Path(dirpath) / fname
+            try:
+                fp.chmod(fp.stat().st_mode | stat.S_IWUSR)
+            except OSError:
+                pass
 
     compat = check_compat(pkg, profile)
     design_text = ""
@@ -101,6 +112,10 @@ def create_adapt_scaffold(
         extra_flags.append("--no-recommends")
     if allow_multiple_models:
         extra_flags.append("--allow-multiple-models")
+    if no_builtin:
+        extra_flags.append("--no-builtin")
+    if offline:
+        extra_flags.append("--offline")
     flags_str = " ".join([*extra_flags, *profile_cli_flags(profile)])
     entry = cli_prefix(repo_root)
     ws_dir = out / "ws"
@@ -141,8 +156,9 @@ def create_adapt_scaffold(
         "verify_companions": list(verify_companions),
         "verify_commands": [
             f"{entry} pkg install {install_targets} --workspace {shlex.quote(str(ws_dir))} {flags_str}",
-            f"{entry} pkg verify --workspace {shlex.quote(str(ws_dir))} --pytest",
+            f"{entry} pkg verify --workspace {shlex.quote(str(ws_dir))} --pyright --pytest",
         ],
+        "publish_command": f"{entry} pkg publish {shlex.quote(str(pkg_dst))} --version <new-version>",
         "repo_root": str(repo_root.resolve()),
     }
     plan_path = out / "adapt_plan.json"
@@ -170,6 +186,10 @@ def create_adapt_scaffold(
         "4. Verify numerical parity against `kernels-reference` (or model reference tests) and pass all gates:",
         "```sh",
         *plan_data["verify_commands"],
+        "```",
+        "5. Once verified, bump version and publish to your HTTP registry:",
+        "```sh",
+        str(plan_data["publish_command"]),
         "```",
         "",
     ]

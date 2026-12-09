@@ -175,61 +175,62 @@ git switch --detach 9f321de
 
 ## 快速上手
 
-完整实操教程（含改调度策略代码热重载 + 查看日志 + 热回退完整 Demo、`sleep`/`wake` 与常见问题）请看 **[doc/quickstart_zh.md](doc/quickstart_zh.md)**。
+完整实操教程（安装模块化包、拉起服务、热改单元代码 + 查看日志 + 热回退、`pkg export` / `pkg publish`、`sleep`/`wake` 与常见问题）请看 **[doc/quickstart_zh.md](doc/quickstart_zh.md)** 和 **[.claude/skills/rsinfer-packages/SKILL.md](.claude/skills/rsinfer-packages/SKILL.md)**。
 
-### 1. 4×SM100 一键起停与热更新（`deploy/`）
+### 1. 安装模型与功能包并启动服务（`deploy/bin/rsinfer`）
 
-`deploy/serve_ds1017.sh` 会自动按当前 Python 的 `torch.version.cuda` 对齐多版本 `CUDA_HOME`、`nvcc`、`LD_LIBRARY_PATH`、`TRITON_PTXAS_PATH` 与 `nvidia.cu13` 的 `CPATH`：
+RSInfer 主仓库（`engine/`）只保留模型无关的微内核与通用运行底座；模型（`qwen38`、`ds1017`）、硬件算子库（`kernels-triton`、`kernels-flashinfer`、`kernels-cuda`、`kernels-deepinfer`、`kernels-tilelang`）、状态/层单元及可选功能（`hicache`）均通过包管理器按需装入工作区：
 
 ```bash
+# 1. 激活 Python 3.12 环境（或执行 `uv sync --python 3.12 --extra cpu|gpu`）
 source /path/to/venv/bin/activate
-export RSINFER_MODEL=/path/to/DeepSeek-V4.1-Flash-1017
 
-# 后台一键启动 4×SM100 DS1017（DP4/EP4，默认端口 8000，运行目录 run/rsinfer）
-./deploy/serve_ds1017.sh serve --gpus 0,1,2,3
-./deploy/serve_ds1017.sh status
+# 2. 配置公开包仓库（或自建 HTTP / 本地目录仓库）
+./deploy/bin/rsinfer pkg config set-registry https://open-agent-infra.github.io/rsinfer-packages
+./deploy/bin/rsinfer pkg search
 
-# 流式对话或标准 OpenAI API 请求
-./deploy/serve_ds1017.sh chat "用三句话介绍一下什么是推理引擎热更新。" --max-tokens 128
+# 3. 将模型和可选特性安装到工作区（计划热改代码时建议加 --mode copy）
+./deploy/bin/rsinfer pkg install qwen38 hicache -w ./ws-qwen --mode copy
+# 若运行 DeepSeek-V4.1-Flash（DS1017）：
+# ./deploy/bin/rsinfer pkg install ds1017 -w ./ws-ds --mode copy
+
+# 4. 校验工作区目录、清单/导入规则，并可选执行 pyright / pytest
+./deploy/bin/rsinfer pkg verify -w ./ws-qwen --pyright
+
+# 5. 从工作区启动 OpenAI 兼容服务（默认端口 8000，运行目录 run/rsinfer）
+./deploy/bin/rsinfer serve /path/to/Qwen3.8-27B --workspace ./ws-qwen --cuda-graph auto --hicache-size 2 --detach
+# 若为 4×SM100 DS1017（DP4/EP4）：
+# ./deploy/bin/rsinfer serve /path/to/DeepSeek-V4.1-Flash-1017 --workspace ./ws-ds --gpus 0,1,2,3 --cuda-graph auto --detach
+
+./deploy/bin/rsinfer status
+./deploy/bin/rsinfer chat "用三句话介绍一下什么是推理引擎热更新。" --max-tokens 128
+
 curl -s http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"DeepSeek-V4.1-Flash","messages":[{"role":"user","content":"1+1=?"}],"max_tokens":32,"temperature":0}'
+  -d '{"model":"Qwen3.8-27B","messages":[{"role":"user","content":"1+1=?"}],"max_tokens":32,"temperature":0}'
 
-# 在跑着的引擎上直接热改配置或代码（不重启、不重载权重）
-./deploy/serve_ds1017.sh control apply --config '{"sched.overlap": false}' --dry-run
-./deploy/serve_ds1017.sh control check --source .
-./deploy/serve_ds1017.sh control apply --source . --dry-run
-./deploy/serve_ds1017.sh control apply --source . --intent "说明本次改动"
+# 6. 直接热改 ./ws-qwen 里的配置或单元代码（不重启、不重载权重）
+./deploy/bin/rsinfer control apply --config '{"sched.overlap": false}' --dry-run
+./deploy/bin/rsinfer control check --source ./ws-qwen
+./deploy/bin/rsinfer control apply --source ./ws-qwen --dry-run
+./deploy/bin/rsinfer control apply --source ./ws-qwen --intent "说明本次改动"
+
+# 7. 查看本地修改并导出新版包以供发布
+./deploy/bin/rsinfer pkg status -w ./ws-qwen
+./deploy/bin/rsinfer pkg export qwen38 -w ./ws-qwen -o ./dist/qwen38-v2 --version 0.2.0
 
 # 查看各进程日志（<run>/host-a/snapshots/.run/<role>-<index>-<seq>/log）
 ls run/rsinfer/host-a/snapshots/.run/*/log
 
 # 临时让出/恢复显存，或彻底停服
-./deploy/serve_ds1017.sh sleep --wait-empty
-./deploy/serve_ds1017.sh wake
-./deploy/serve_ds1017.sh stop
+./deploy/bin/rsinfer sleep --wait-empty
+./deploy/bin/rsinfer wake
+./deploy/bin/rsinfer stop
 ```
 
-通用单机命令行（支持 `Qwen3.8-27B`、单卡与 CPU 调试）详见 [deploy/README.md](deploy/README.md)。
+完整单机命令与包管理参数（单卡、多卡、CPU 调试、`checkpoint` 及全部 `pkg` 子命令）详见 [deploy/README.md](deploy/README.md)。
 
-### 2. 在物理机上评测 `master` 基线（`tests/gpu/ds1017_bench/`）
-
-评测脚本会自动在临时隔离目录 `.runs/bench-*` 上施加探针、跑完自动清理，不污染 git 工作树：
-
-```bash
-# 官方 131K YoCo Prefill（64K 单点；不传数字则跑 4K–64K 全档）
-./tests/gpu/ds1017_bench/run_rsinfer_official.sh prefill --gpus 0,1,2,3 65536
-
-# 官方 131K YoCo Decode（每卡 D=256；不传数字则跑 4–256 全档）
-./tests/gpu/ds1017_bench/run_rsinfer_official.sh decode  --gpus 0,1,2,3 256
-
-# AgentX 多轮回放基准
-./tests/gpu/ds1017_bench/run_agentx.sh run-rsinfer --gpus 0,1,2,3 /path/to/agentx_eval 32
-```
-
-数据准备与完整参数见 [tests/gpu/ds1017_bench/README_zh.md](tests/gpu/ds1017_bench/README_zh.md)。
-
-### 3. 本地类型检查、测试与 TLA+ 形式化验证
+### 2. 本地类型检查、测试与 TLA+ 形式化验证
 
 ```bash
 uv sync --python 3.12 --extra cpu

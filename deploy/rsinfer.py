@@ -49,7 +49,7 @@ from deploy.pkg.env import probe_environment  # noqa: E402
 from deploy.pkg.manifest import discover_packages  # noqa: E402
 from deploy.pkg.recipes import RecipeEntry, discover_recipes, recipe_for_config  # noqa: E402
 from deploy.pkg.resolver import resolve_packages  # noqa: E402
-from deploy.pkg.workspace import assemble_workspace, default_registry_roots, read_lockfile  # noqa: E402
+from deploy.pkg.workspace import WorkspaceError, assemble_workspace, default_registry_roots, read_lockfile  # noqa: E402
 
 if TYPE_CHECKING:
     from core.common.ids import UnitId
@@ -297,11 +297,29 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
     model = Path(args.model).resolve()
     cfg = read_config(model)
     run = args.run.resolve()
-    run.mkdir(parents=True, exist_ok=True)
     ws_opt: Path | None = getattr(args, "workspace", None)
-    recipe_ws = ws_opt.resolve() if ws_opt is not None else (
-        args.source.resolve() if read_lockfile(args.source) is not None else None
-    )
+    src_opt: Path = Path(args.source).resolve()
+    if ws_opt is not None and src_opt != REPO.resolve() and ws_opt.resolve() != src_opt:
+        raise SystemExit(
+            f"conflicting --workspace ({ws_opt.resolve()}) and --source ({src_opt}): pass only one"
+        )
+    if ws_opt is not None:
+        ws_resolved = ws_opt.resolve()
+        if not ws_resolved.is_dir() or not (ws_resolved / "engine" / "framework.toml").is_file():
+            raise SystemExit(
+                f"workspace {ws_resolved} does not exist or is not initialized: "
+                f"run `rsinfer pkg install <model-pkg> -w {ws_opt}` first"
+            )
+        recipe_ws: Path | None = ws_resolved
+    elif src_opt != REPO.resolve():
+        if not src_opt.is_dir() or not (src_opt / "engine" / "framework.toml").is_file():
+            raise SystemExit(
+                f"source workspace {src_opt} does not exist or is not initialized: "
+                f"run `rsinfer pkg install <model-pkg> -w {args.source}` first"
+            )
+        recipe_ws = src_opt
+    else:
+        recipe_ws = None
     recipe_entry = recipe_for(cfg, workspace=recipe_ws)
     recipe = recipe_entry.module
     requested_pkgs = [recipe_entry.package_name]
@@ -316,7 +334,7 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
     if args.hicache_size > 0 and not has_host_cache:
         raise SystemExit(
             "--hicache-size requires the 'hicache' package (unit state.host_cache); "
-            "install it with `rsinfer pkg install hicache --workspace <ws>`"
+            f"install it with `rsinfer pkg install hicache --workspace {source}`"
         )
     hicache_cfg = hicache_config(args)
     if not has_host_cache and not hicache_cfg.get("hicache.mooncake_master"):
@@ -372,6 +390,7 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
         **recipe.config(args, cfg, model),
         **parse_set(args.set),
     }
+    run.mkdir(parents=True, exist_ok=True)
     topo_file, config_file = run / "topology.json", run / "config.json"
     topo_file.write_bytes(msgspec.json.encode(topology))
     config_file.write_text(json.dumps(config, indent=1))
@@ -686,6 +705,14 @@ def cmd_chat(args: argparse.Namespace, completion: bool) -> int:
 
 def cmd_checkpoint(args: argparse.Namespace) -> int:
     ws: Path | None = getattr(args, "workspace", None)
+    if ws is not None:
+        ws_resolved = ws.resolve()
+        if not ws_resolved.is_dir() or not (ws_resolved / "engine" / "framework.toml").is_file():
+            raise SystemExit(
+                f"workspace {ws_resolved} does not exist or is not initialized: "
+                f"run `rsinfer pkg install <model-pkg> -w {ws}` first"
+            )
+        ws = ws_resolved
     _add_package_units_to_sys_path(ws if ws is not None else REPO)
     return recipe_for(read_config(args.config.resolve()), workspace=ws).module.checkpoint(args)
 
@@ -781,16 +808,21 @@ def _engine_target(p: argparse.ArgumentParser) -> None:
 
 def _extract_workspace_from_argv(argv: list[str]) -> Path | None:
     """Pre-scan argv for ``--workspace`` / ``-w`` / ``--source`` so model recipes load before full parsing."""
+    if argv and argv[0] == "pkg":
+        return None
     for flag in ("--workspace", "-w", "--source"):
         for i, tok in enumerate(argv):
+            p: Path | None = None
             if tok == flag and i + 1 < len(argv):
                 p = Path(argv[i + 1])
-                if read_lockfile(p) is not None:
-                    return p
             elif tok.startswith(f"{flag}="):
                 p = Path(tok.split("=", 1)[1])
-                if read_lockfile(p) is not None:
-                    return p
+            if p is not None:
+                try:
+                    if read_lockfile(p) is not None:
+                        return p
+                except WorkspaceError:
+                    return None
     return None
 
 

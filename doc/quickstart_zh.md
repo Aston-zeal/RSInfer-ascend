@@ -1,94 +1,112 @@
-# RSInfer 快速上手与热更新实操指南
+# RSInfer 快速上手、包管理与热更新实操指南
 
 [English](quickstart.md) | [简体中文](quickstart_zh.md)
 
-本文面向刚拿到仓库、希望在 GPU 物理机上快速拉起 RSInfer、体验**不重启热改配置与代码**、查看进程日志以及运行一键评测的开发者。以 4×SM100 上的 DeepSeek-V4.1-Flash（DS1017，DP4/EP4）为例；通用单机 CLI（含 Qwen3.8、单卡与 CPU 调试）详见 [deploy/README.md](../deploy/README.md)。
+本文面向刚拿到仓库的开发者，演示如何基于裸核心 RSInfer 安装模块化模型/特性包、拉起 OpenAI 兼容服务、体验**不重启热改配置与单元代码**，并将 RSI 改动导出为新版包发布。完整命令参数见 [deploy/README.md](../deploy/README.md) 与 [.claude/skills/rsinfer-packages/SKILL.md](../.claude/skills/rsinfer-packages/SKILL.md)。
 
-## 1. 环境准备
+## 1. 环境与包仓库准备
 
-激活已安装 PyTorch 与对应算子库（DeepGEMM、FlashMLA、TileKernels、DeepSelect、TileLang）的 Python 环境，并指定模型目录：
+激活 Python 3.12+ 环境（或运行 `uv sync --python 3.12 --extra cpu` / `--extra gpu`），然后配置包仓库地址：
 
 ```bash
 source /path/to/venv/bin/activate
-export RSINFER_MODEL=/path/to/DeepSeek-V4.1-Flash-1017
+
+# 配置公开静态包仓库（或自建 HTTP / 本地目录仓库）
+./deploy/bin/rsinfer pkg config set-registry https://open-agent-infra.github.io/rsinfer-packages
+
+# 搜索可用模型、算子库、状态、层与特性包
+./deploy/bin/rsinfer pkg search
+./deploy/bin/rsinfer pkg info qwen38
 ```
 
-- 也可以不提前激活或导出变量，直接在每条命令里显式传 `--python /path/to/python` 和 `--model /path/to/DeepSeek-V4.1-Flash-1017`。
-- `deploy/serve_ds1017.sh` 与 `tests/gpu/ds1017_bench/` 下的脚本会自动查询当前 Python 的 `torch.version.cuda`，将 `CUDA_HOME`、`nvcc`、`LD_LIBRARY_PATH`、`TRITON_PTXAS_PATH` 对齐到对应的 `/usr/local/cuda-<ver>`，并自动把 `nvidia.cu13` 头文件目录加入 `CPATH`（若需要自定义工具链，可传 `--cuda-env <script.sh>`）。
+`./deploy/bin/rsinfer` 会按 `RSINFER_PYTHON` → 当前 `$VIRTUAL_ENV`/`$CONDA_PREFIX` → 仓库 `.venv` → `uv` 顺序自动选择 Python（也可直接运行 `python deploy/rsinfer.py`）。
 
-## 2. 一键启动服务与发送请求
+## 2. 安装包到工作区并校验
+
+按需将模型包和可选特性（如 `hicache`）安装到工作区。若打算原地热改单元代码（RSI），请加 `--mode copy`；默认 `--mode symlink` 会以只读符号链接共享缓存。
 
 ```bash
-# 后台启动 4 卡 DS1017（默认 GPU 0,1,2,3，端口 8000，运行目录 run/rsinfer）
-# 首次加载权重与录制 CUDA Graph 通常需要 2~3 分钟，就绪后自动返回
-./deploy/serve_ds1017.sh serve --gpus 0,1,2,3
+# 单卡 Qwen3.8 + HiCache（自动解析并安装推荐 GPU 算子包）
+./deploy/bin/rsinfer pkg install qwen38 hicache -w ./ws-qwen --mode copy
 
-# 查看引擎进程、HTTP / 控制面地址、当前系统身份和健康状态
-./deploy/serve_ds1017.sh status
+# 若在 CPU 环境或只用纯 PyTorch 参照实现（跳过推荐 GPU 算子包）：
+# ./deploy/bin/rsinfer pkg install qwen38 -w ./ws-qwen-cpu --no-recommends --mode copy
 
-# 流式对话与补全（自动从 run/rsinfer/engine.json 读取 URL 和模型名）
-./deploy/serve_ds1017.sh chat "用三句话介绍一下什么是推理引擎热更新。" --max-tokens 128
-./deploy/serve_ds1017.sh complete "The capital of France is" --max-tokens 32
+# 若部署 4×SM100 DeepSeek-V4.1-Flash（DS1017）：
+# ./deploy/bin/rsinfer pkg install ds1017 -w ./ws-ds --mode copy
+
+# 运行 Gate 0–2 校验（目录布局、静态清单/导入规则、pyright）
+./deploy/bin/rsinfer pkg verify -w ./ws-qwen --pyright
 ```
 
-也可以直接调用标准 OpenAI 兼容 HTTP API。先用 `/v1/models` 确认实际对外模型名（DS1017 配方默认为 **`DeepSeek-V4.1-Flash`**，启动时可用 `-- --served-model-name <NAME>` 自定义）：
+## 3. 启动服务与发送请求
+
+```bash
+# 后台启动（默认 GPU 0、端口 8000、运行目录 run/rsinfer）
+./deploy/bin/rsinfer serve /path/to/Qwen3.8-27B \
+  --workspace ./ws-qwen \
+  --cuda-graph auto \
+  --hicache-size 2 \
+  --detach
+
+# 4×SM100 DS1017（DP4/EP4）：
+# ./deploy/bin/rsinfer serve /path/to/DeepSeek-V4.1-Flash-1017 \
+#   --workspace ./ws-ds --gpus 0,1,2,3 --cuda-graph auto --detach
+
+# 查看引擎进程、HTTP / 控制面地址、系统身份与健康状态
+./deploy/bin/rsinfer status
+
+# 流式对话与补全
+./deploy/bin/rsinfer chat "用三句话介绍一下什么是推理引擎热更新。" --max-tokens 128
+./deploy/bin/rsinfer complete "The capital of France is" --max-tokens 32
+```
+
+也可直接调用标准 OpenAI 兼容 HTTP API（`/v1/models`、`/v1/chat/completions`、`/v1/completions`）：
 
 ```bash
 curl -s http://127.0.0.1:8000/v1/models
 
 curl -s http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"DeepSeek-V4.1-Flash","messages":[{"role":"user","content":"1+1=?"}],"max_tokens":32,"temperature":0}'
+  -d '{"model":"Qwen3.8-27B","messages":[{"role":"user","content":"17 * 23 = ?"}],"max_tokens":32,"temperature":0}'
 ```
 
-> 常用启动选项：`--foreground`（前台运行直到 Ctrl-C）、`--dry-run`（仅生成拓扑与配置并打印启动命令）、`--port <PORT>`、`--run <RUN_DIR>`、`--mem-fraction <F>`（默认 `0.80`）。完整选项运行 `./deploy/serve_ds1017.sh --help` 查看。
-
-## 3. 在跑着的引擎上玩热变更（`control` / `apply`）
-
-RSInfer 将每个模块建模为独立单元；改单元代码或配置时，控制面会自动推导最小影响面，只重载受影响的单元，**无需重启进程，也不丢失已加载的权重和 KV/SWA 状态**。
-
-### 3.1 查看运行态拓扑、单元与变更日志
+若需要生成小尺寸随机权重用于 CPU 或冒烟测试：
 
 ```bash
-# 控制面状态与所有进程/单元的当前版本
-./deploy/serve_ds1017.sh control status
-
-# 查看全部变更历史记录（每次 commit 对应一个新的系统 identity）
-./deploy/serve_ds1017.sh control logs
-
-# 导出完整的进程与单元内省信息（JSON 体积较大）
-./deploy/serve_ds1017.sh control introspect | less
-# 或保存/用 jq 筛选：
-./deploy/serve_ds1017.sh control introspect > /tmp/introspect.json
+./deploy/bin/rsinfer checkpoint --workspace ./ws-qwen --config /path/to/config-dir --layers 2 --out ./rand-ckpt --device cpu
 ```
 
-> **提示**：`control introspect` 输出的 JSON 较长，直接接 `| head -n 60` 时，`head` 提前关闭管道会导致 Python 客户端在 stderr 打印 `BrokenPipeError`（属于管道提前关闭的正常行为，对前 60 行输出和引擎本身没有任何影响）；建议改用 `| less`、`> /tmp/introspect.json`、`| jq` 或 `2>/dev/null | head -n 60`。
+## 4. 在跑着的引擎上热变更（`control apply`）
 
-### 3.2 热改配置（不重载权重与 CUDA Graph）
+修改 `./ws-qwen/engine/` 下的单元代码或配置时，控制面会自动推导最小影响面，只重载受影响单元，**无需重启进程，也不丢失权重与 KV 缓存**。
 
-先用 `--dry-run` 预演变更计划，确认动作范围后再真正应用：
+### 4.1 查看运行态拓扑与变更历史
 
 ```bash
-# 预演：查看将修改的配置键与受影响单元
-./deploy/serve_ds1017.sh control apply --config '{"sched.overlap": false}' --dry-run
-
-# 热生效
-./deploy/serve_ds1017.sh control apply --config '{"sched.overlap": false}' --intent "disable overlap"
-
-# 改回开启
-./deploy/serve_ds1017.sh control apply --config '{"sched.overlap": true}' --intent "restore overlap"
+./deploy/bin/rsinfer control status
+./deploy/bin/rsinfer control logs
+./deploy/bin/rsinfer control introspect | less
 ```
 
-### 3.3 热改单元代码与查看进程日志（完整闭环 Demo）
+### 4.2 热改实时配置项
 
-下面以调度策略单元 [engine/policies/fcfs/unit.py](../engine/policies/fcfs/unit.py) 为例演示一次完整的代码热更新与热回退：它运行在 `sched-0` 进程里，热重载只需秒级，4 个 GPU worker 既不重拉权重也不重录 CUDA Graph。
+```bash
+./deploy/bin/rsinfer control apply --config '{"sched.overlap": false}' --dry-run
+./deploy/bin/rsinfer control apply --config '{"sched.overlap": false}' --intent "disable overlap"
+./deploy/bin/rsinfer control apply --config '{"sched.overlap": true}' --intent "restore overlap"
+```
+
+### 4.3 热改调度策略代码并检查进程日志
+
+调度策略单元（`./ws-qwen/engine/policies/fcfs/unit.py`）运行在 `sched-0` 进程里，热重载只需 1–2 秒，不影响 GPU worker 的权重与 CUDA Graph。
 
 **第 1 步：给 `Fcfs.order` 加一行 stderr 日志**
 
 ```bash
 python - <<'PY'
 from pathlib import Path
-p = Path("engine/policies/fcfs/unit.py")
+p = Path("ws-qwen/engine/policies/fcfs/unit.py")
 s = p.read_text()
 s = s.replace(
     "class Fcfs:\n    def order(self, waiting: Sequence[Candidate]) -> list[int]:\n",
@@ -103,74 +121,48 @@ PY
 **第 2 步：静态检查 → 预演计划 → 热应用**
 
 ```bash
-# 静态检查工作区源码树与单元清单
-./deploy/serve_ds1017.sh control check --source .
-
-# 预演变更计划（可以看到只重载 sched-0 上的 policies.fcfs）
-./deploy/serve_ds1017.sh control apply --source . --dry-run
-
-# 真正热应用到运行中的引擎
-./deploy/serve_ds1017.sh control apply --source . --intent "demo fcfs hot reload"
+./deploy/bin/rsinfer control check --source ./ws-qwen
+./deploy/bin/rsinfer control apply --source ./ws-qwen --dry-run
+./deploy/bin/rsinfer control apply --source ./ws-qwen --intent "demo fcfs hot reload"
 ```
 
-**第 3 步：发请求并查看进程日志确认新代码已生效**
+**第 3 步：发请求并核对日志**
 
-各引擎进程的 stdout/stderr 日志位于 **`<run>/host-a/snapshots/.run/<role>-<index>-<seq>/log`**（例如 `frontend-0-0/log`、`sched-0-1/log`、`worker-0-2/log` ～ `worker-3-5/log`）：
+进程日志位于 `<run>/host-a/snapshots/.run/<role>-<index>-<seq>/log`：
 
 ```bash
-./deploy/serve_ds1017.sh chat "Hello!" --max-tokens 16
+./deploy/bin/rsinfer chat "Hello!" --max-tokens 16
 grep "hot-reload-demo" run/rsinfer/host-a/snapshots/.run/sched-0-*/log | tail -n 5
 ```
 
-看到 `[hot-reload-demo] ordering 1 req(s)`，说明热更新已经在运行中的调度器上生效。
-
-**第 4 步：一键热回退（仓库恢复干净，引擎仍不重启）**
+**第 4 步：查看本地修改、导出新版包或一键回退**
 
 ```bash
-git checkout -- engine/policies/fcfs/unit.py
-./deploy/serve_ds1017.sh control apply --source . --intent "revert demo"
+# 查看工作区里哪些已安装包被修改过
+./deploy/bin/rsinfer pkg status -w ./ws-qwen
+
+# 将修改后的包导出为独立版本目录，供后续 `pkg publish` 发布
+./deploy/bin/rsinfer pkg export policy-fcfs -w ./ws-qwen -o ./dist/policy-fcfs-v2 --version 0.2.0
+
+# 或者丢弃本地修改恢复到锁文件版本并热回退：
+./deploy/bin/rsinfer pkg sync -w ./ws-qwen --force-overwrite
+./deploy/bin/rsinfer control apply --source ./ws-qwen --intent "revert demo"
 ```
 
-### 3.4 在途请求处理与框架边界
+### 4.4 在途请求与框架边界
 
-- **引擎正有在途请求时**：除纯 live 配置键外，默认 `apply` 会被安全拒绝。可按需要加上：
-  - `--wait-empty [SECONDS]`：前端暂停接收新请求，等当前在途请求跑完后自动热更；
-  - `--force`：立即中止在途请求并执行热更。
-- **框架本体边界**：[engine/framework.toml](../engine/framework.toml) 列出的框架核心模块不支持热重载，修改后 `apply` 会以 `escalate.restart_engine` 明确拒绝并要求重启引擎；其余业务单元（调度器、策略、前端、模型、层、kernel、状态等）均支持热改。更详细的热改开发约定与排障见 [.claude/skills/rsinfer/SKILL.md](../.claude/skills/rsinfer/SKILL.md)。
+- 有在途请求时，除纯 live 配置键外默认拒绝 `apply`；可加 `--wait-empty [SECONDS]` 平滑排空或 `--force` 立即中止在途请求。
+- 修改 [engine/framework.toml](../engine/framework.toml) 列出的框架核心模块会返回 `escalate.restart_engine`（需重启）；其余业务单元均支持热改。详见 [.claude/skills/rsinfer/SKILL.md](../.claude/skills/rsinfer/SKILL.md)。
 
-## 4. 释放/恢复显存（`sleep` / `wake`）与停服
-
-临时要把卡让给测试或其他任务、又不想销毁引擎控制面时，可以让引擎进入 `sleep`：
+## 5. 休眠、唤醒与停止
 
 ```bash
-# 等在途请求结束后释放 4 卡权重与状态池显存（引擎返回 400 拒绝新请求）
-./deploy/serve_ds1017.sh sleep --wait-empty
-nvidia-smi
+# 释放 GPU 显存，保留控制面
+./deploy/bin/rsinfer sleep --wait-empty
 
-# 从 checkpoint 重新加载权重、重建状态池与 CUDA Graph 并恢复服务
-./deploy/serve_ds1017.sh wake
+# 重新装载权重并恢复服务
+./deploy/bin/rsinfer wake
 
-# 彻底停止引擎并清理所有进程
-./deploy/serve_ds1017.sh stop
+# 停止引擎及全部进程
+./deploy/bin/rsinfer stop
 ```
-
-## 5. 一键运行 DS1017 / AgentX 基准评测
-
-跑评测前先 `stop` 释放 `0,1,2,3`，或直接指定空闲的 4 张卡（例如 `--gpus 4,5,6,7`）。评测脚本会自动把探针打在 `.runs/bench-*` 临时隔离副本中、退出时自动清理，不会污染 git 工作树：
-
-```bash
-# 官方 Prefill 单点（64K token budget；不传数字则跑 4K–64K 全档）
-./tests/gpu/ds1017_bench/run_rsinfer_official.sh prefill --gpus 0,1,2,3 65536
-
-# 官方 Decode 单点（D=256/GPU；不传数字则跑 4–256 全档）
-./tests/gpu/ds1017_bench/run_rsinfer_official.sh decode --gpus 0,1,2,3 256
-
-# AgentX 回放评测（<SUITE_PREFIX> 对应 <prefix>.json 与 <prefix>.i32）
-./tests/gpu/ds1017_bench/run_agentx.sh run-rsinfer --gpus 0,1,2,3 /path/to/agentx_eval 32
-```
-
-- 更多评测选项、输出格式与数据准备方式见 [tests/gpu/ds1017_bench/README.md](../tests/gpu/ds1017_bench/README_zh.md)。
-- 仓库中的主要演进分支也可直接用同一套命令体验：
-  - `master`：主干基线；
-  - [`optimized-deepinfer`](https://github.com/open-agent-infra/RSInfer/blob/87567b2e2960b3017bbcb5f5cbed9b9778a318ee/tests/gpu/ds1017_bench/README_zh.md)：集成 AKA 优化算子（评测脚本额外支持 `--aka-profile auto|official|validated|expanded` 与 `--aka-warmup`）；
-  - [`exp/agentx-opt`](https://github.com/open-agent-infra/RSInfer/blob/9f321de350336549fb594ee127937c3cc443c796/tests/gpu/ds1017_bench/README_zh.md)：面向 AgentX 并发负载的调度与路径优化分支。

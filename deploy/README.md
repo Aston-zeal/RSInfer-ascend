@@ -1,28 +1,47 @@
-# 部署：在一台机器上跑引擎（2026-11-11 起是 `rsinfer.py`）
+# 部署与包管理：在一台机器上装包并跑引擎
 
-`deploy/` 放的是不属于 pytest 的部署工具。用户同意为它新开这个顶层目录。
+`deploy/` 放的是不属于 pytest 的部署与包管理工具。用户同意为它新开这个顶层目录。
 
-- `rsinfer.py`：命令行。2026-11-11 取代了 `qwen38.py`：命令按"引擎的生命周期"和"改跑着的引擎"分开，不再绑死一个模型。
-- `serve_ds1017.sh`：DS1017（4×SM100，DP4/EP4）的一键启动与热改封装。会自动按当前 Python 的 `torch.version.cuda` 对齐多版本 CUDA 工具链（`CUDA_HOME`、`nvcc`、`LD_LIBRARY_PATH`、`TRITON_PTXAS_PATH`）并从 `nvidia.cu13` 补齐 `CPATH`，支持 `serve` / `status` / `chat` / `complete` / `control` / `sleep` / `wake` / `stop`。完整实操示例（含改配置/改代码热更新 Demo 与进程日志路径）见 [../doc/quickstart.md](../doc/quickstart.md)。
-- `models/`：每个模型家族一个 recipe，按模型目录的 `config.json` 选。`hf.py` 是几个 recipe 共用的读配置、截层。
-  - `qwen38.py`：`Qwen3_5ForConditionalGeneration` / `Qwen3_5ForCausalLM`。
-  - `ds1017.py`（2026-11-14）：`DeepseekV41ForCausalLM`，DeepSeek-V4.1 的文本模型（[../doc/specs/v1-ds1017.md](../doc/specs/v1-ds1017.md)）。它自己的参数有 `--ds-backend`（`dsv4.backend`：`auto`、`reference`、`tilelang`、`deepinfer`；`auto` 在装了 DeepInfer 那几个 kernel 库的 SM 10.0 卡上选 `deepinfer`，显式点名某个后端时只用它自己的 kernel）、`--yoco-clip`（默认 0 关闭，给 140 启用 YoCo compact 有界重放）与 `--yoco-mask`；`--page-size` 不给时是 128（DeepInfer 的 block，它的分页 indexer 要每页 64 或 128 个 latent；Qwen 不给时是 16）；完整模型默认开启前缀缓存（仅截层后无 `kv.paged` 时关闭）；不支持 `--dummy`（它的矩阵按 FP8/FP4 字节和 scale 存，`initialize_dummy_weights` 只填浮点张量；随机权重用 `checkpoint` 生成）。
-  - 两族模型的单元都提供 `model@1`，一个 worker 只装一族：`serve` 在拓扑里把 worker 的单元列出来，去掉别的 recipe 独有的（`WORKER_ONLY`）；`control apply --source` / `check --source` 按新工作区重算名单并在变化时更新拓扑。
-- 引擎进程只从引擎的快照和 Python 环境里 import（节点代理把每个进程的 `PYTHONPATH` 设成快照目录）。所以 `tilelang` 和 DeepInfer 的 kernel 库（DeepGEMM、FlashMLA、TileKernels、DeepSelect）要装进跑引擎的那个 Python 环境里；用 `pip install --target` 放在一边的，引擎进程看不到，`kernels.tilelang` 就什么都不注册，层用参照 kernel。多版本 CUDA 主机上直接用 `deploy/serve_ds1017.sh` 即可自动对齐 `nvcc` 与 `CPATH`。
+- `bin/rsinfer`：便捷入口脚本，按 `RSINFER_PYTHON` → `$VIRTUAL_ENV`/`$CONDA_PREFIX` → 仓库 `.venv` → `uv` → `python3` 自动选择 Python 3.12+ 并调用 `deploy/rsinfer.py`。
+- `rsinfer.py`：主命令行。包含引擎生命周期（`serve` / `status` / `stop` / `sleep` / `wake`）、热改控制面（`control`）、请求（`chat` / `complete`）、随机权重（`checkpoint`）以及模块化包管理（`pkg`）。
+- `pkg/`：模块化包管理器（`rsinfer pkg ...`）。裸核心仓库只包含域无关微内核与通用基础设施，模型（`qwen38`、`ds1017`）、硬件算子库、状态/层单元和可选特性（如 `hicache`）均通过 `pkg install` 安装到独立工作区（`--workspace` / `-w`），再经 `serve <model> --workspace ./ws` 运行。详细用法与 RSI 导出/发布流程见 [../.claude/skills/rsinfer-packages/SKILL.md](../.claude/skills/rsinfer-packages/SKILL.md)。
+- `models/hf.py`：各模型包 `recipe.py` 共用的配置读取与截层工具；具体模型配方随模型包安装到 `<workspace>/.rsinfer/packages/<pkg>/recipe.py` 中，按模型目录 `config.json` 自动匹配。多模型工作区安装需显式传 `--allow-multiple-models`，启动时 `serve` 自动按目标模型配方过滤 `WORKER_ONLY` 单元。
+- 引擎进程只从快照和当前 Python 环境 import（节点代理把每个进程的 `PYTHONPATH` 设成快照目录）。第三方 GPU 算子库（FlashInfer、Triton、TileLang、DeepGEMM、FlashMLA、TileKernels、DeepSelect 等）需装进跑引擎的 Python 环境。
 
-## 命令
+## 包管理命令（`rsinfer pkg`）
 
-`A="uv run python deploy/rsinfer.py"`（GPU 环境不是 uv 管的时候，用那个环境的 `python`）。
+常用子命令（`A="./deploy/bin/rsinfer"`）：
 
 | 命令 | 做什么 |
 |---|---|
-| `$A serve <模型目录>` | 起一个引擎：前端、调度宿主、一个 worker（TP1），经过 `python -m core.control serve --spawn-agents`。默认在前台跑到 Ctrl-C；`--detach` 在后台跑，引擎起来就返回；`--dry-run` 只写拓扑和配置、打印命令 |
+| `$A pkg config set-registry <URL\|PATH>` | 设为默认包仓库（支持 GitHub Pages 静态仓库、HTTP 仓库或本地目录）；`add-registry` / `remove-registry` / `show` 管理多层仓库 |
+| `$A pkg search [关键词]` / `$A pkg list [-w ./ws]` | 搜索仓库里的包 / 列出仓库包或工作区已安装包（本地修改过的包会标出 `[modified]`） |
+| `$A pkg info <包名>[==版本]` | 查看包的元信息、版本、依赖与来源 |
+| `$A pkg install <包...> -w ./ws [--mode copy\|symlink]` | 解析并安装包到工作区（`--no-recommends` 跳过推荐 GPU 算子包；`--allow-multiple-models` 允许同工作区装多个模型；`--base-workspace` 基于已有工作区增量构建；`--offline` 仅用本地与缓存） |
+| `$A pkg remove <包...> -w ./ws` | 卸载包并清理不再被依赖的传递包 |
+| `$A pkg verify -w ./ws [--pyright] [--pytest]` | 执行 Gate 0–3 校验（目录布局、静态清单/导入、pyright、包内测试） |
+| `$A pkg status -w ./ws` | 对比当前工作区与安装快照，列出每个已安装包的新增/修改/删除文件 |
+| `$A pkg export <包名> -w ./ws -o <目录> [--version V]` | 将工作区里对某包的 RSI 修改打包导出为可发布的源码包目录 |
+| `$A pkg sync -w ./ws [--force-overwrite]` | 按 `rsinfer.lock.toml` 重新同步工作区（加 `--force-overwrite` 丢弃本地修改恢复锁版本） |
+| `$A pkg adapt <包> --target-arch <arch> --out <目录>` | 为目标硬件脚手架化跨硬件适配包与验证命令 |
+| `$A pkg build-static <packages_dir> --out <dir> --public-url <url>` | 生成或增量合并（`--merge-index`）静态包仓库（适用于 GitHub Pages / Releases） |
+| `$A pkg serve-registry` / `publish` / `yank` | 启动可变 HTTP 包仓库、发布包版本、撤回或撤销撤回（`--undo`） |
+
+常用环境变量：`RSINFER_CONFIG`（配置文件路径）、`RSINFER_PKG_CACHE`（下载与解压缓存目录）、`RSINFER_REGISTRY`（前置额外仓库）、`RSINFER_PYTHON`（`deploy/bin/rsinfer` 优先使用的 Python 解释器）。
+
+## 引擎生命周期命令
+
+`A="./deploy/bin/rsinfer"`（或 `uv run python deploy/rsinfer.py` / `<venv>/bin/python deploy/rsinfer.py`）。
+
+| 命令 | 做什么 |
+|---|---|
+| `$A serve <模型目录> --workspace ./ws` | 从已装包工作区起引擎：前端、调度宿主、一个或多个 worker。默认前台运行；`--detach` 后台运行；`--dry-run` 只写拓扑和配置 |
 | `$A status` | 引擎在不在跑、URL、控制面地址、身份、各进程状态、`/health` |
-| `$A stop` | 停引擎：给控制面发 SIGTERM（控制面已经不在时，给留下的每个进程都发），等这个引擎的进程全部退出；到 `--timeout`（默认 60 秒）还没退的 kill 掉。这个引擎的进程只按 `<run>/control` 和 `<run>/host-a/` 认，嵌在运行目录里的另一个引擎不受影响 |
-| `$A sleep` / `$A wake` | 让出显存 / 拿回来（`holder.sleep`，见下面「睡和醒」） |
-| `$A control <命令> ...` | 控制面客户端（`python -m core.control.client`）：`check`、`apply`、`status`、`introspect`、`logs`，参数照旧；控制面地址从运行目录里找 |
-| `$A chat "..."` / `$A complete "..."` | 发一个请求（chat 或 completions），流式打到标准输出 |
-| `$A checkpoint --config <目录> --out <目录>` | 按一份配置生成随机权重，布局和这个模型家族的真 checkpoint 一样（Qwen3.8：多模态命名 `model.language_model.*`，外加加载器会跳过的 `visual`、`mtp` 张量）；可以只保留前 N 层 |
+| `$A stop` | 停引擎：给控制面发 SIGTERM 等进程退出，超时 `--timeout`（默认 60 秒）后强制 kill |
+| `$A sleep` / `$A wake` | 让出显存 / 恢复权重与状态池（`holder.sleep`） |
+| `$A control <命令> ...` | 控制面客户端（`python -m core.control.client`）：`check`、`apply`、`status`、`introspect`、`logs`；热改工作区时传 `--source ./ws` |
+| `$A chat "..."` / `$A complete "..."` | 发一个请求（chat 或 completions），流式输出 |
+| `$A checkpoint --workspace ./ws --config <目录> --out <目录>` | 按工作区里的模型配方生成随机权重，用于测试 |
 
 **运行目录**（`--run`，默认 `run/rsinfer`）就是一个引擎：拓扑和配置（`topology.json`、`config.json`）、控制面的状态（`control/`）、快照和各进程的日志（`host-a/snapshots/`）、`engine.json`（控制面进程、URL、控制面地址），`--detach` 时还有 `engine.log`。每个命令都靠 `--run` 找到它的引擎；一个运行目录里同时只能有一个引擎，上一个引擎还有进程留着（比如控制面崩了，worker 还在）时 `serve` 也拒绝，先 `stop`。
 

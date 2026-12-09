@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import difflib
 
 from .env import CompatCheck, TargetProfile, check_compat
 from .manifest import PackageManifest
@@ -39,6 +40,7 @@ class ResolveResult:
     skipped_recommends: tuple[SkippedRecommend, ...] = ()
     errors: tuple[str, ...] = ()
     near_matches: tuple[NearMatchCandidate, ...] = ()
+    warnings: tuple[str, ...] = ()
 
 
 def _parse_req(spec: str) -> tuple[str, str]:
@@ -51,7 +53,17 @@ def _is_yanked(pkg: PackageManifest) -> bool:
 
 
 def _combine_specs(a: str, b: str) -> str:
-    parts = [s.strip() for s in (a, b) if s and s.strip()]
+    """Merge comma-separated version clauses while preserving order and removing exact duplicates."""
+    seen: set[str] = set()
+    parts: list[str] = []
+    for raw in (a, b):
+        if not raw:
+            continue
+        for clause in raw.split(","):
+            c = clause.strip()
+            if c and c not in seen:
+                seen.add(c)
+                parts.append(c)
     return ",".join(parts)
 
 
@@ -136,12 +148,14 @@ def resolve_packages(
     near_matches: list[NearMatchCandidate] = []
     skipped_recs: dict[str, SkippedRecommend] = {}
     selected: dict[str, PackageManifest] = {}
+    warnings: list[str] = []
 
     for _ in range(max_passes):
         errors = []
         near_matches = []
         skipped_recs = {}
         selected = {}
+        warnings = []
         explicit_pins: dict[str, str] = {}
         newly_pinned = False
 
@@ -149,12 +163,16 @@ def resolve_packages(
         required_versions: list[tuple[str, str, str]] = []  # (requester, pkg_name, version_spec)
         required_caps: list[tuple[str, str]] = []  # (requester, capability)
         for spec in list(existing) + list(requested):
+            if not spec or not spec.strip():
+                errors.append("empty package specifier is not allowed")
+                continue
             try:
                 name, ver = _parse_req(spec)
             except ValueError as exc:
                 errors.append(str(exc))
                 continue
             if not name:
+                errors.append(f"invalid empty package name in specifier {spec!r}")
                 continue
             if name not in variants_map:
                 # Maybe user requested a virtual capability directly (e.g. "policy.order@1").
@@ -174,7 +192,19 @@ def resolve_packages(
                     if chosen is not None:
                         queue.append((chosen.name, f"=={chosen.version}", True, chosen))
                     continue
-                errors.append(f"unknown package {spec!r}")
+                suggestions = difflib.get_close_matches(name.lower(), [k.lower() for k in variants_map], n=3, cutoff=0.5)
+                if suggestions:
+                    lower_to_real = {k.lower(): k for k in variants_map}
+                    pretty = ", ".join(lower_to_real[s] for s in suggestions)
+                    errors.append(f"unknown package {spec!r} (did you mean: {pretty}?)")
+                elif not variants_map:
+                    errors.append(
+                        f"unknown package {spec!r} (no package registries configured; "
+                        "run `rsinfer pkg config set-registry https://open-agent-infra.github.io/rsinfer-packages` "
+                        "or pass `--registry <url-or-dir>`)"
+                    )
+                else:
+                    errors.append(f"unknown package {spec!r}")
                 continue
             if ver and not any(version_matches(p.version, ver) for p in variants_map[name]):
                 avail = ", ".join(sorted({p.version for p in variants_map[name]}))
@@ -225,10 +255,20 @@ def resolve_packages(
                 if pkg is None or compat is None:
                     if is_required:
                         pre_only = [p.version for p in variants if version_matches(p.version, effective_ver) and is_prerelease(p.version) and not _is_yanked(p)]
+                        yanked_only = [p for p in variants if version_matches(p.version, effective_ver) and _is_yanked(p)]
                         if pre_only and not allow_prerelease:
                             errors.append(
                                 f"package {pkg_name!r} only has prerelease version(s) {', '.join(sorted(set(pre_only)))}; "
                                 f"pass --pre or pin exact version (e.g. {pkg_name}=={pre_only[0]})"
+                            )
+                        elif yanked_only:
+                            y_desc = ", ".join(
+                                f"{p.version}" + (f" ({p.remote.yank_reason})" if p.remote and p.remote.yank_reason else "")
+                                for p in yanked_only
+                            )
+                            errors.append(
+                                f"package {pkg_name!r} matching {effective_ver or '*'} only has yanked release(s): {y_desc} "
+                                f"(pin exact version e.g. {pkg_name}=={yanked_only[0].version} to override)"
                             )
                         elif "," in effective_ver:
                             errors.append(
@@ -261,6 +301,9 @@ def resolve_packages(
 
                 visited.add(pkg_name)
                 selected[pkg.name] = pkg
+                if _is_yanked(pkg):
+                    reason_txt = f": {pkg.remote.yank_reason}" if pkg.remote and pkg.remote.yank_reason else ""
+                    warnings.append(f"selected yanked release {pkg.name}@{pkg.version}{reason_txt}")
 
                 for dep in pkg.requires.packages:
                     dep_name, dep_ver = _parse_req(dep)
@@ -343,7 +386,12 @@ def resolve_packages(
     # policy.compose@1, ledger@1, etc.) based on actual unit manifests placed into each role.
     role_service_owners: dict[tuple[str, str], list[tuple[str, str]]] = {}
     for pkg in sorted(selected.values(), key=lambda p: p.name):
-        for uid, role, svc in pkg.unit_service_roles():
+        try:
+            roles_list = pkg.unit_service_roles()
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
+        for uid, role, svc in roles_list:
             role_service_owners.setdefault((role, svc), []).append((pkg.name, uid))
 
     for (role, svc), owners in sorted(role_service_owners.items()):
@@ -370,6 +418,7 @@ def resolve_packages(
         skipped_recommends=tuple(sorted(skipped_recs.values(), key=lambda s: s.package)),
         errors=tuple(errors),
         near_matches=tuple(sorted(near_matches, key=lambda n: (-n.score, n.package.name))),
+        warnings=tuple(warnings),
     )
 
 

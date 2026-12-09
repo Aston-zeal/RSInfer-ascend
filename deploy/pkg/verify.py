@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .manifest import PackageManifest, load_package
-from .workspace import read_lockfile
+from .workspace import WorkspaceError, read_lockfile
 
 
 @dataclass(frozen=True)
@@ -48,14 +48,21 @@ def verify_workspace(
     g0_errors: list[str] = []
     if not (engine_dir / "framework.toml").is_file():
         g0_errors.append(f"missing core framework.toml under {engine_dir}")
-    lock = read_lockfile(ws)
+    try:
+        lock = read_lockfile(ws)
+    except WorkspaceError as exc:
+        g0_errors.append(str(exc))
+        lock = None
     loaded_pkgs: list[PackageManifest] = []
     if lock is not None:
         for lp in lock.packages:
             if not lp.root.is_dir() or not (lp.root / "package.toml").is_file():
                 g0_errors.append(f"locked package {lp.name!r} source missing at {lp.root}")
             else:
-                loaded_pkgs.append(load_package(lp.root))
+                try:
+                    loaded_pkgs.append(load_package(lp.root))
+                except ValueError as exc:
+                    g0_errors.append(str(exc))
     gates.append(
         GateResult(
             gate="gate0.layout",
@@ -200,6 +207,7 @@ def _gate2_pyright(engine_dir: Path, repo_root: Path) -> GateResult:
     # the candidate engine_dir (never repo packages/) and passing engine_dir as CLI target.
     cfg: dict[str, Any] = {
         "pythonVersion": "3.12",
+        "pythonPlatform": "Linux",
         "typeCheckingMode": "strict",
         "reportMissingTypeStubs": False,
         "reportPrivateUsage": False,
@@ -209,6 +217,7 @@ def _gate2_pyright(engine_dir: Path, repo_root: Path) -> GateResult:
         "reportUnknownParameterType": False,
         "reportMissingParameterType": False,
         "reportUnknownLambdaType": False,
+        "reportDeprecated": False,
     }
     pyproject = repo_root / "pyproject.toml"
     if pyproject.is_file():

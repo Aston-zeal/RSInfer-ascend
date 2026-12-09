@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import sys
 import tomllib
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from . import PACKAGE_FILE
-from .versioning import version_sort_key
+from .versioning import parse_version, version_sort_key
 
 CATEGORIES = frozenset({"model", "state", "layer", "kernel", "policy", "feature"})
 _VALID_PKG_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -117,7 +118,10 @@ class PackageManifest:
             return self._cached_units if self._cached_units is not None else ()
         ids: list[str] = []
         for path in sorted(self.units_dir.rglob("unit.toml")):
-            data = tomllib.loads(path.read_text(encoding="utf-8"))
+            try:
+                data = tomllib.loads(path.read_text(encoding="utf-8"))
+            except tomllib.TOMLDecodeError as exc:
+                raise ValueError(f"{path}: invalid unit.toml: {exc}") from exc
             uid = str(data.get("unit", {}).get("id", ""))
             if uid:
                 ids.append(uid)
@@ -129,7 +133,10 @@ class PackageManifest:
             return self._cached_service_roles if self._cached_service_roles is not None else ()
         out: list[tuple[str, str, str]] = []
         for path in sorted(self.units_dir.rglob("unit.toml")):
-            data = tomllib.loads(path.read_text(encoding="utf-8"))
+            try:
+                data = tomllib.loads(path.read_text(encoding="utf-8"))
+            except tomllib.TOMLDecodeError as exc:
+                raise ValueError(f"{path}: invalid unit.toml: {exc}") from exc
             unit_sec = data.get("unit") or {}
             uid = str(unit_sec.get("id", ""))
             roles = [str(r) for r in (unit_sec.get("process") or ())]
@@ -167,11 +174,30 @@ def _tuple_str(section: dict[str, Any], key: str, default: tuple[str, ...] = ())
     return tuple(str(x) for x in raw)
 
 
+def _ensure_contained_relpath(root: Path, rel: str, *, field_name: str, manifest_file: Path) -> str:
+    """Validate that relative package path ``rel`` does not escape ``root`` via ``..`` or absolute paths."""
+    cleaned = rel.strip()
+    if not cleaned:
+        return ""
+    p = Path(cleaned)
+    if p.is_absolute() or ".." in p.parts:
+        raise ValueError(f"{manifest_file}: {field_name}={cleaned!r} must be a relative path inside {root}")
+    resolved = (root / p).resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError(f"{manifest_file}: {field_name}={cleaned!r} resolves outside package root {root}")
+    return cleaned
+
+
 def load_package(path: Path) -> PackageManifest:
     """Parse one ``package.toml`` (accepts either the file or its containing directory)."""
     manifest_file = path / PACKAGE_FILE if path.is_dir() else path
     root = manifest_file.parent.resolve()
-    raw = tomllib.loads(manifest_file.read_text(encoding="utf-8"))
+    try:
+        raw = tomllib.loads(manifest_file.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"{manifest_file}: invalid TOML: {exc}") from exc
+    except OSError as exc:
+        raise ValueError(f"{manifest_file}: cannot read manifest: {exc}") from exc
     pkg = raw.get("package") or {}
     name = str(pkg.get("name", "")).strip()
     version = str(pkg.get("version", "")).strip()
@@ -182,6 +208,10 @@ def load_package(path: Path) -> PackageManifest:
         raise ValueError(
             f"{manifest_file}: invalid package name {name!r}; must match {_VALID_PKG_NAME.pattern} without '..'"
         )
+    try:
+        parse_version(version)
+    except ValueError as exc:
+        raise ValueError(f"{manifest_file}: {exc}") from exc
     if category not in CATEGORIES:
         raise ValueError(f"{manifest_file}: invalid category {category!r}; expected one of {sorted(CATEGORIES)}")
 
@@ -208,15 +238,26 @@ def load_package(path: Path) -> PackageManifest:
     recommends_raw = raw.get("recommends") or {}
     recommends = RecommendsSpec(packages=_tuple_str(recommends_raw, "packages"))
     entry_raw = raw.get("entry") or {}
-    entry = EntrySpec(
-        units_root=str(entry_raw.get("units_root", "units")),
-        recipe=str(entry_raw.get("recipe", "")),
+    units_root = _ensure_contained_relpath(
+        root, str(entry_raw.get("units_root", "units")), field_name="[entry].units_root", manifest_file=manifest_file
+    ) or "units"
+    recipe_rel = _ensure_contained_relpath(
+        root, str(entry_raw.get("recipe", "")), field_name="[entry].recipe", manifest_file=manifest_file
     )
+    entry = EntrySpec(units_root=units_root, recipe=recipe_rel)
     verify_raw = raw.get("verify") or {}
-    verify = VerifySpec(pytest=_tuple_str(verify_raw, "pytest"))
+    pytest_rels = tuple(
+        _ensure_contained_relpath(root, item, field_name="[verify].pytest", manifest_file=manifest_file)
+        for item in _tuple_str(verify_raw, "pytest")
+        if item.strip()
+    )
+    verify = VerifySpec(pytest=pytest_rels)
     adapt_raw = raw.get("adapt") or {}
+    design_rel = _ensure_contained_relpath(
+        root, str(adapt_raw.get("design", "")), field_name="[adapt].design", manifest_file=manifest_file
+    )
     adapt = AdaptSpec(
-        design=str(adapt_raw.get("design", "")),
+        design=design_rel,
         notes=str(adapt_raw.get("notes", "")),
     )
     return PackageManifest(
@@ -255,7 +296,11 @@ def discover_variants(roots: Sequence[Path]) -> dict[str, tuple[PackageManifest,
             rel_parts = manifest_file.relative_to(resolved_root).parts
             if any(part.startswith(".") or part == "__pycache__" for part in rel_parts):
                 continue
-            pkg = load_package(manifest_file)
+            try:
+                pkg = load_package(manifest_file)
+            except ValueError as exc:
+                print(f"warning: skipping invalid package manifest: {exc}", file=sys.stderr)
+                continue
             key = (pkg.name, pkg.version, tuple(a.lower() for a in pkg.compat.archs), pkg.compat.cuda)
             if key in in_root_keys:
                 raise ValueError(
@@ -293,7 +338,23 @@ def search_packages(
         else:
             flat.append(val)
     out: list[PackageManifest] = []
-    for pkg in sorted(flat, key=lambda p: (p.category, p.name, p.version, str(p.root))):
+    # Group by (category, name) and sort versions descending (non-yanked first) while preserving registry priority order.
+    grouped_rows: dict[tuple[str, str], list[tuple[int, PackageManifest]]] = {}
+    for idx, pkg in enumerate(flat):
+        grouped_rows.setdefault((pkg.category, pkg.name), []).append((idx, pkg))
+    ordered_flat: list[PackageManifest] = []
+    for key in sorted(grouped_rows):
+        rows_for_pkg = grouped_rows[key]
+        rows_for_pkg.sort(key=lambda item: item[0])
+        rows_for_pkg.sort(
+            key=lambda item: (
+                0 if (item[1].remote is not None and item[1].remote.yanked) else 1,
+                version_sort_key(item[1].version),
+            ),
+            reverse=True,
+        )
+        ordered_flat.extend(p for _, p in rows_for_pkg)
+    for pkg in ordered_flat:
         if category and pkg.category != category:
             continue
         if not q:

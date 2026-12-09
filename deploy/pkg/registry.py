@@ -9,7 +9,9 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -74,7 +76,8 @@ def read_user_config() -> dict[str, Any]:
         return {}
     try:
         return dict(tomllib.loads(path.read_text(encoding="utf-8")))
-    except (OSError, tomllib.TOMLDecodeError):
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        print(f"warning: ignoring invalid user config {path}: {exc}", file=sys.stderr)
         return {}
 
 
@@ -402,6 +405,18 @@ def _safe_extract_into(tarball_bytes: bytes, dest: Path) -> None:
                     target.write_bytes(src.read())
 
 
+def _set_files_readonly(root: Path) -> None:
+    """Mark extracted cache files read-only so symlink-mode edits cannot silently poison shared cache."""
+    for dirpath, _, filenames in os.walk(root):
+        for fname in filenames:
+            fpath = Path(dirpath) / fname
+            try:
+                mode = fpath.stat().st_mode
+                fpath.chmod(mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+            except OSError:
+                pass
+
+
 def materialize_package(
     pkg: PackageManifest,
     *,
@@ -454,6 +469,7 @@ def materialize_package(
             extracted_root.rename(final_tmp)
             shutil.rmtree(tmp_dir, ignore_errors=True)
             tmp_dir = final_tmp
+        _set_files_readonly(tmp_dir)
         try:
             tmp_dir.rename(target_dir)
         except OSError:

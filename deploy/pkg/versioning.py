@@ -137,6 +137,8 @@ def parse_requirement(spec: str) -> tuple[str, str]:
     if "@" in text and not any(op in text for op in ("==", "!=", ">=", "<=", "~=", ">", "<")):
         name, _, ver = text.partition("@")
         ver_clean = ver.strip()
+        if ver_clean:
+            parse_version(ver_clean)
         return name.strip(), (f"=={ver_clean}" if ver_clean else "")
     m = _REQ_SPLIT_RE.match(text)
     if not m:
@@ -147,13 +149,21 @@ def parse_requirement(spec: str) -> tuple[str, str]:
         return name, ""
     if rest.startswith("@"):
         ver_clean = rest[1:].strip()
+        if ver_clean:
+            parse_version(ver_clean)
         return name, (f"=={ver_clean}" if ver_clean else "")
-    # Validate syntax eagerly so malformed specs produce clear errors.
+    # Validate syntax and version operands eagerly so malformed specs produce clear errors.
     for clause in rest.split(","):
         if not clause.strip():
             continue
-        if not _SPEC_ITEM_RE.match(clause):
+        cm = _SPEC_ITEM_RE.match(clause)
+        if not cm:
             raise ValueError(f"invalid version specifier {rest!r} in requirement {spec!r}")
+        op, rhs = cm.group(1), cm.group(2)
+        if op in ("==", "@") and rhs.endswith(".*"):
+            parse_version(rhs[:-2])
+        else:
+            parse_version(rhs)
     return name, rest
 
 

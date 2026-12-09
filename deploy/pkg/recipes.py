@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from .manifest import PackageManifest, discover_packages
-from .workspace import default_registry_roots, read_lockfile
+from .registry import RegistryError, configured_registries, fetch_remote_variants, is_http_registry
+from .workspace import WorkspaceError, default_registry_roots, read_lockfile
 
 
 @dataclass(frozen=True)
@@ -42,7 +43,10 @@ def discover_recipes(
     """Discover model recipes from an installed workspace's lockfile, or all packages in monorepo mode."""
     entries: list[RecipeEntry] = []
     if workspace is not None:
-        lock = read_lockfile(workspace)
+        try:
+            lock = read_lockfile(workspace)
+        except WorkspaceError:
+            return entries
         if lock is not None:
             for lp in lock.packages:
                 if lp.recipe is not None and lp.recipe.is_file():
@@ -71,6 +75,33 @@ def load_recipe(name: str, repo_root: Path, *, extra_registries: Sequence[Path] 
     raise KeyError(f"no recipe found for model package {name!r}")
 
 
+def _suggest_registry_model_package(cfg: dict[str, Any], repo_root: Path | None) -> str:
+    """Look up a matching model package in local or configured HTTP registries for actionable hints."""
+    if repo_root is not None:
+        for cand in discover_recipes(repo_root=repo_root):
+            if cand.module.matches(cfg):
+                return cand.package_name
+    archs = {str(a) for a in (cfg.get("architectures") or ())}
+    model_type = str(cfg.get("model_type") or "")
+    for reg_spec in configured_registries():
+        try:
+            if is_http_registry(reg_spec):
+                variants_map = fetch_remote_variants(reg_spec, timeout_s=5.0)
+                candidates = [vs[0] for vs in variants_map.values() if vs]
+            else:
+                candidates = list(discover_packages([Path(reg_spec).expanduser().resolve()]).values())
+        except (RegistryError, OSError, ValueError):
+            continue
+        for pkg in sorted(candidates, key=lambda p: p.name):
+            if pkg.category != "model":
+                continue
+            if archs and archs.intersection(pkg.provides.models):
+                return pkg.name
+            if model_type and model_type.lower() in " ".join((pkg.name, *pkg.tags, *pkg.provides.models)).lower():
+                return pkg.name
+    return ""
+
+
 def recipe_for_config(
     cfg: dict[str, Any],
     recipes: Sequence[RecipeEntry],
@@ -83,13 +114,23 @@ def recipe_for_config(
             return entry
     kinds = cfg.get("architectures") or cfg.get("model_type")
     known = [getattr(r.module, "NAME", r.package_name) for r in recipes]
-    hint = ""
-    if repo_root is not None:
-        all_recipes = discover_recipes(repo_root=repo_root)
-        for cand in all_recipes:
-            if cand.module.matches(cfg):
-                hint = f" (available in registry: install with `rsinfer pkg install {cand.package_name}`)"
-                break
+    suggested = _suggest_registry_model_package(cfg, repo_root)
+    if suggested:
+        hint = (
+            f" (available in registry: install with `rsinfer pkg install {suggested} -w ./ws` "
+            "and serve with `--workspace ./ws`)"
+        )
+    elif not configured_registries():
+        hint = (
+            " (no package registry configured; run "
+            "`rsinfer pkg config set-registry https://open-agent-infra.github.io/rsinfer-packages`, "
+            "then `rsinfer pkg install <model-pkg> -w ./ws` and serve with `--workspace ./ws`)"
+        )
+    else:
+        hint = (
+            " (install a matching model package into a workspace with "
+            "`rsinfer pkg install <model-pkg> -w ./ws` and serve with `--workspace ./ws`)"
+        )
     raise SystemExit(
         f"no installed model recipe serves {kinds}: installed are {known}{hint}"
     )

@@ -22,7 +22,7 @@ description: Working in the RSInfer repository - where each component, unit, tes
 | `pyproject.toml`、`uv.lock` | 依赖与 pytest / pyright 配置 |
 | `third_party/` | `aka`（Atrex Kernel Agent SDK 子模块，详见 `optimize-kernels-with-aka` skill） |
 | `.claude/skills/rsinfer/SKILL.md` | 本文件：目录地图与热改开发。Claude Code 按 skill 自动加载，其他 agent 照 AGENTS.md 的指引读它。用户同意为它新开 `.claude/` |
-| `deploy/` | 部署工具，不属于 pytest，用户同意为它新开这个顶层目录。`rsinfer.py`：命令行，在一台机器上起引擎、看状态、停、睡和醒（`serve` / `status` / `stop` / `sleep` / `wake`），改跑着的引擎（`control`，即控制面客户端），发请求（`chat` / `complete`），生成测试用的 checkpoint（`checkpoint`）；`serve_ds1017.sh`：DS1017 4×SM100 一键启动与热改封装（自动匹配多版本 CUDA 与 `nvidia.cu13` `CPATH`）；`models/`：每个模型家族一个 recipe（`qwen38.py`、`ds1017.py` 及共用工具 `hf.py`），按 `config.json` 选；说明见 `deploy/README.md`；在 pyright 的范围内 |
+| `deploy/` | 部署与包管理工具，不属于 pytest，用户同意为它新开这个顶层目录。`bin/rsinfer`：便捷启动脚本；`rsinfer.py`：主命令行（`serve` / `status` / `stop` / `sleep` / `wake` / `control` / `chat` / `complete` / `checkpoint` / `pkg`）；`pkg/`：模块化包管理器（详见 [`rsinfer-packages` skill](../rsinfer-packages/SKILL.md)）；`models/hf.py`：各模型包 `recipe.py` 共用的 HF 配置读取与截层工具；说明见 `deploy/README.md`；在 pyright 的范围内 |
 
 ### `engine/`
 
@@ -63,6 +63,8 @@ description: Working in the RSInfer repository - where each component, unit, tes
 阶段 2 的文本前端：`engine/frontend/http/`、`tokenizer/`、`detok/` 是前端的三个单元（`frontend.http` 也是变更时引擎的门：变更期间新请求回 503，`api.py` 的 `Gate`），`frontend/interfaces.py`（它们之间的本地接口）和 `transport.py`（前端的两条记录流）是它们共用的库；`engine/sched/reqs/` 是调度宿主里的请求表状态单元 `sched.reqs`。来源、行为和运行方法见 `engine/frontend/README.md`。
 
 worker 里的执行层单元（阶段 2，eager 和 TP1 decode graph，`stage2-contract.md` §6）：
+
+> **模块化包拆分说明**：当前仓库的 `engine/` 为裸核心底座（框架本体 + 控制面 + 调度/前端/通用执行器与存储骨架）。下表中具体的模型（`models.qwen38`、`models.ds1017`）、硬件算子库（`kernels.{reference,torch_graph,triton,flashinfer,cuda,ds1017,tilelang,deepinfer}`）、层/策略/状态扩展单元与可选特性（`state.host_cache` / `hicache`）均作为独立包托管在外部包仓库（如 `open-agent-infra/rsinfer-packages`），通过 `deploy/bin/rsinfer pkg install <pkg> -w ./ws` 装配进工作区 `<ws>/engine/` 后再启动服务。详见 [`.claude/skills/rsinfer-packages/SKILL.md`](../rsinfer-packages/SKILL.md)。
 
 | 路径 | 内容 |
 |---|---|
