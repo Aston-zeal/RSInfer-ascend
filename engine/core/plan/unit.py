@@ -30,14 +30,20 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 
 from core.contracts.kernels import CAPTURE
-from core.contracts.plan import GRAPH, Backend, PersistentBatch, Phase, Plan, PlanKey, PlanService
+from core.contracts.plan import (GRAPH, Backend, CommitBackend, PersistentBatch, Phase, Plan, PlanKey, PlanService,
+                                 SpecPlugin)
 from core.contracts.records import BatchPlan
 from core.contracts.state import StateDecl
 from core.contracts.tensor import Tensor
 from platforms.base import StaleGraph
 from core.plan.graph import (Dependencies, DraftExtendGraphPlan, DraftGraphPlan, GraphPlan, VerifyGraphPlan,
-                             buckets, eager_draft_padding_steps, eager_padding_step, eager_verify_padding_step, fetch)
-from unit.runtime.proxy import provision_of
+                             buckets, eager_draft_padding_steps, eager_padding_step, eager_verify_padding_step,
+                             fetch_backends)
+from unit.runtime.proxy import ServiceProxy, provision_of
+
+
+def _unwrap(obj: Any) -> Any:
+    return provision_of(obj).target() if isinstance(obj, ServiceProxy) else obj
 
 
 def phase_of(plan: BatchPlan) -> Phase:
@@ -50,13 +56,15 @@ class EagerPlan:
 
     def __init__(self, model: Any, backends: Sequence[Backend]) -> None:
         self.model, self.backends = model, list(backends)
+        self.fetchers = fetch_backends(self.backends)
 
     def run(self, batch: PersistentBatch, plan: BatchPlan, input_ids: Tensor, positions: Tensor,
             last_index: Tensor) -> Tensor:
         key = PlanKey(phase_of(plan), 0)
         for backend in self.backends:
             backend.prepare(batch, plan, key)
-        fetch(self.backends, input_ids, positions)
+        for fetcher in self.fetchers:
+            fetcher.fetch(input_ids, positions)
         return self.model.forward(input_ids, positions, last_index)
 
 
@@ -79,12 +87,15 @@ class Plans:
     """``plan@1``."""
 
     def __init__(self, model: Any, backends: Sequence[Backend], required: bool = False, *,
-                 attention: Sequence[Backend] = (), gdn: Sequence[Backend] = ()) -> None:
+                 draft_backends: Sequence[Backend] = (), commit_backends: Sequence[Backend] = (),
+                 spec_plugin: SpecPlugin | None = None) -> None:
         self.eager = EagerPlan(model, backends)
         self.required = required
-        self.attention, self.gdn = list(attention), list(gdn)
-        """The backends a draft forward prepares (the draft model has attention layers only), and those
-        that commit a verify step's GDN states."""
+        self.draft_backends, self.commit_backends = list(draft_backends), list(commit_backends)
+        """The backends a draft forward prepares, and those implementing ``CommitBackend`` that
+        commit recurrent states after a speculative verify step."""
+        self.spec_plugin = spec_plugin
+        """Optional ``SpecPlugin`` exposed on ``model.spec_plugin``."""
         self.resolved: Mapping[str, Any] = {}
         """The start-up record (``resolution``, and what became of the graphs)."""
         self.idle_graph: Any = None
@@ -102,9 +113,13 @@ class Plans:
     def replay_idle(self) -> bool:
         if self.idle_graph is None or self.deps is None or not self.deps.valid():
             return False
-        self.eager.model.prepare_idle()
+        prepare_idle = getattr(self.eager.model, "prepare_idle", None)
+        if prepare_idle is not None:
+            prepare_idle()
         self.idle_graph.replay()
-        self.eager.model.stepped()
+        stepped = getattr(self.eager.model, "stepped", None)
+        if stepped is not None:
+            stepped()
         return True
 
     def buckets(self, phase: Phase) -> list[int]:
@@ -164,30 +179,35 @@ class Plans:
                 return self.draft_graphs[min(fits)].run(batch, view, input_ids, positions, hidden)
             if self.required and self.draft_graphs:
                 raise StaleGraph(f"no ready draft graph holds {len(view.rows)} rows, and graphs are required")
-        for backend in self.attention:
+        for backend in self.draft_backends:
             backend.prepare(batch, view, PlanKey(phase_of(view), 0))
         return self.eager.model.draft_forward(input_ids, positions, hidden, last_index)
 
     def commit(self, steps: Tensor, track_steps: Tensor) -> None:
-        for backend in self.gdn:
-            cast(Any, backend).commit(steps, track_steps)
+        for backend in self.commit_backends:
+            cast(CommitBackend, backend).commit(steps, track_steps)
 
     def close(self) -> None:
         """After the step stream and the consumers of the last logits are done. The graphs' pool
         goes back to the device: PyTorch would keep its blocks cached where the next graphs,
         recorded into a pool of their own, cannot use them."""
-        if not self.graphs and not self.verify_graphs and self.idle_graph is None:
+        had_cuda_graphs = bool(self.graphs or self.verify_graphs or self.draft_graphs or self.idle_graph is not None)
+        if not had_cuda_graphs and self.spec_plugin is None:
             return
-        torch.cuda.synchronize()
+        if had_cuda_graphs:
+            torch.cuda.synchronize()
         if self.idle_graph is not None:
             self.idle_graph.close()
             self.idle_graph = None
         for graph in [*self.graphs.values(), *self.verify_graphs.values(), *self.draft_graphs.values()]:
             graph.close()
+        if self.spec_plugin is not None:
+            self.spec_plugin.close_graphs()
         self.graphs, self.verify_graphs, self.draft_graphs, self.deps, self.replayed = {}, {}, {}, None, None
         for backend in self.eager.backends:
             backend.release_graphs()
-        torch.cuda.empty_cache()
+        if had_cuda_graphs:
+            torch.cuda.empty_cache()
 
 
 class Unit:
@@ -199,15 +219,45 @@ class Unit:
         self.model, self.backends = model, backends
         self.catalog = ctx.use("kernels.catalog@1")
         self.batch, self.weights = ctx.use("worker.batch@1"), ctx.use("state.weights@1")
-        if steps := int(getattr(model, "draft_tokens", 0)):
+        paged_kinds = list(dict.fromkeys(d.kind for d in model.assembly.states if d.lifetime == "request"))
+        if len(paged_kinds) > 1:
+            raise ValueError(f"worker.batch supports at most one paged (request-lifetime) state kind, got {paged_kinds}")
+        register_paged = getattr(self.batch, "register_paged", None)
+        if register_paged is not None:
+            for kind in paged_kinds:
+                register_paged(kind)
+        raw_plugin = getattr(model, "spec_plugin", None)
+        validated_plugin: SpecPlugin | None = None
+        if raw_plugin is not None:
+            target = _unwrap(raw_plugin)
+            if not isinstance(target, SpecPlugin):
+                raise TypeError(
+                    f"model.spec_plugin ({type(target).__name__}) must implement core.contracts.plan.SpecPlugin"
+                )
+            validated_plugin = cast(SpecPlugin, raw_plugin)
+        steps = int(getattr(model, "draft_tokens", 0))
+        spec_plugin = validated_plugin if steps else None
+        if spec_plugin is not None:
+            caps = spec_plugin.capabilities
+            if caps.owns_draft_tokens and not caps.skip_standard_draft_graphs:
+                raise ValueError(
+                    "SpecPlugin with owns_draft_tokens=True must also set skip_standard_draft_graphs=True"
+                )
+        if steps and (spec_plugin is None or not spec_plugin.capabilities.owns_draft_tokens):
             # Record graph dependencies after all batch buffers exist; the executor's
             # initialization must not invalidate the verify graphs just captured here.
             self.batch.prepare_spec(steps, model.hidden_size, model.dtype)
         self.stores = {kind: store for kind, store in model.stores.items()
                        if any(d.kind == kind for d in model.assembly.states)}
+        commit_backends = [b for b in backends if isinstance(_unwrap(b), CommitBackend)]
+        explicit_draft = getattr(model, "draft_backends", None)
+        if explicit_draft is not None:
+            draft_backends = [model.backends[item] if isinstance(item, str) else item for item in explicit_draft]
+        else:
+            draft_backends = [b for b in backends if not isinstance(_unwrap(b), CommitBackend)]
         self.plans = Plans(model, backends, required=mode == "required",
-                           attention=[b for n, b in zip(names, backends, strict=True) if n == "layers.attn@1"],
-                           gdn=[b for n, b in zip(names, backends, strict=True) if n == "layers.gdn@1"])
+                           draft_backends=draft_backends, commit_backends=commit_backends,
+                           spec_plugin=spec_plugin)
         ctx.effect(lambda: self.plans.close, label="decode graphs")
         resolved = resolution(ctx.platform, model.assembly.states,
                               {name: b.resolve(model.assembly.states) for name, b in zip(names, backends, strict=True)})
@@ -255,13 +305,18 @@ class Unit:
         # steps share, eager ones included: that is not the graphs', stays when they are closed,
         # and is there before their memory is counted, on a cold start as after a reload.
         steps = int(getattr(self.model, "draft_tokens", 0))  # speculation: verify steps are replayed instead
-        attention = self.plans.attention
-        hidden = self.batch.binding.buffers()["spec.hidden"][:1] if steps else None
+        plugin = self.plans.spec_plugin
+        skip_std_draft = plugin is not None and plugin.capabilities.skip_standard_draft_graphs
+        draft_backends = self.plans.draft_backends
+        buffers = self.batch.binding.buffers()
+        hidden = buffers["spec.hidden"][:1] if steps and "spec.hidden" in buffers else None
         with recorder.warmup(), self.catalog.recording() as used:
             if steps:
-                assert hidden is not None
                 eager_verify_padding_step(self.batch, self.model, self.backends, stores, device, steps)
-                eager_draft_padding_steps(self.batch, self.model, attention, stores, device, steps, hidden.clone())
+                if not skip_std_draft:
+                    assert hidden is not None
+                    eager_draft_padding_steps(self.batch, self.model, draft_backends, stores, device, steps,
+                                              hidden.clone())
             else:
                 eager_padding_step(self.batch, self.model, self.backends, stores, device)
         uncapturable = sorted(s for s in used if not self.catalog.describe(s).capturable)
@@ -269,8 +324,11 @@ class Unit:
             return f"uncapturable decode kernels: {uncapturable}", {}
         graphs: dict[int, Any] = {size: VerifyGraphPlan(size, steps, device, self.backends) if steps
                                   else GraphPlan(size, device, self.backends) for size in sorted(sizes, reverse=True)}
-        drafts: dict[int, DraftGraphPlan] = ({size: DraftGraphPlan(size, self.model.hidden_size, hidden.dtype, device, attention)
-                                              for size in graphs} if steps > 2 and hidden is not None else {})
+        drafts: dict[int, DraftGraphPlan] = (
+            {size: DraftGraphPlan(size, self.model.hidden_size, hidden.dtype, device, draft_backends)
+             for size in graphs}
+            if steps > 2 and hidden is not None and not skip_std_draft else {}
+        )
         seconds: dict[str, float] = {}
         before = 0
         try:
@@ -285,6 +343,8 @@ class Unit:
                     probe.close()
                     for backend in self.backends:
                         backend.release_graphs()
+            if plugin is not None and steps:
+                plugin.prepare_graphs(list(graphs), steps, device, self.batch, self.backends, graphs, self.catalog)
             torch.cuda.synchronize(device)
             torch.cuda.empty_cache()  # count what the graphs keep, not what a cached block happened to hold
             before = torch.cuda.memory_reserved(device)
@@ -292,11 +352,13 @@ class Unit:
             for size, graph in graphs.items():
                 started = time.perf_counter()
                 graph.capture(self.batch, self.model, stores, recorder)
-                if steps:  # its draft extend runs on its metadata and its output: right after it
-                    graph.extend = DraftExtendGraphPlan(graph, attention)
+                if steps and not skip_std_draft:  # its draft extend runs on its metadata and its output: right after it
+                    graph.extend = DraftExtendGraphPlan(graph, draft_backends)
                     graph.extend.capture(self.batch, self.model, stores, recorder)
                 if size in drafts:
                     drafts[size].capture(self.batch, self.model, stores, recorder)
+                if plugin is not None and steps:
+                    plugin.capture_bucket(size, self.batch, self.model, stores, recorder)
                 seconds[str(size)] = round(time.perf_counter() - started, 3)
             capture_idle = getattr(self.model, "capture_idle", None)
             if not steps and capture_idle is not None:
@@ -314,6 +376,8 @@ class Unit:
                 self.plans.idle_graph = None
             for graph in [*graphs.values(), *drafts.values()]:
                 graph.close()
+            if plugin is not None and steps:
+                plugin.close_graphs()
             for backend in self.backends:
                 backend.release_graphs()
             torch.cuda.empty_cache()
@@ -330,7 +394,9 @@ class Unit:
             self.plans.draft_graphs = dict(sorted(drafts.items()))
         else:
             self.plans.graphs = dict(sorted(graphs.items()))
-        return "", {"seconds": seconds, "kept_bytes": kept, "idle_experts": self.plans.idle_graph is not None}
+        plugin_summary = dict(plugin.graph_summary()) if plugin is not None and steps else {}
+        return "", {"seconds": seconds, "kept_bytes": kept, "idle_graph": self.plans.idle_graph is not None,
+                    **plugin_summary}
 
 
 if TYPE_CHECKING:

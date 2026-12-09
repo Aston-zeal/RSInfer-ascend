@@ -14,7 +14,7 @@ services = ["frontend.tokenizer@1", "frontend.detok@1", "proc.control@1", "proc.
 actions = ["drain"]  # the engine's gate for changes (doc/specs/empty-apply.md)
 
 [config]
-"frontend.model" = { type = "str", default = "Qwen3.8-27B", binding = "startup" }
+"frontend.model" = { type = "str", default = "default", binding = "startup" }
 "frontend.http_bind" = { type = "str", default = "", binding = "startup", doc = "Bind address from deployment configuration." }
 "frontend.http_port" = { type = "int", default = 8000, binding = "startup" }
 "frontend.requests_address" = { type = "dict", default = {}, binding = "startup", doc = "Scheduler request StreamAddress: host, shm or tcp." }

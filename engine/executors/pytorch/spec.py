@@ -11,8 +11,8 @@ A decode step of D tokens per row, from the length ``L`` the row is at, its last
 
 1. ``draft``: the draft model's D - 2 decode forwards, ``d1`` at ``L``, then each argmax at the next;
 2. ``verify``: the target over ``[b, d1 .. d_{D-1}]`` at ``L .. L + D - 1``;
-3. ``accept`` (``spec.accept@1``), and the GDN states of the accepted step committed (``commit``,
-   with the prefix cache's boundary: ``StateTrack`` ``upto = -grid``);
+3. ``accept`` (``spec.accept@1``), and recurrent states of the accepted step committed via
+   ``Plans.commit`` (with the prefix cache's boundary: ``StateTrack`` ``upto = -grid``);
 4. ``draft_extend``: the draft model over the same D positions on the target's hidden states and
    predictions, its row at the accepted end giving the next ``d1`` and hidden state.
 
@@ -31,14 +31,18 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import torch
 
 from core.contracts.columns import Column
+from core.contracts.plan import SpecPlugin
 from core.contracts.records import BatchPlan
+from unit.runtime.proxy import ServiceProxy, provision_of
 
-KIND = "gdn.slots"
+
+def _unwrap(obj: Any) -> Any:
+    return provision_of(obj).target() if isinstance(obj, ServiceProxy) else obj
 
 
 def on_device(values: torch.Tensor, device: torch.device) -> torch.Tensor:
@@ -73,14 +77,30 @@ def track_steps(starts: torch.Tensor, accept_lens: torch.Tensor, grid: int) -> t
     return torch.where(crosses, (end // grid * grid - starts - 1).clamp_min(0), torch.full_like(starts, -1))
 
 
-def spec_draft_tokens(config: Any) -> int:
-    """``spec.num_draft_tokens`` when speculation is on, else 0; the keys checked as SGLang checks them
-    (doc/specs/mtp.md §2.1)."""
+def spec_draft_tokens(config: Any, model: Any = None) -> int:
+    """``spec.num_draft_tokens`` when speculation is on, else 0.
+
+    When ``model`` exposes a ``spec_plugin`` implementing ``core.contracts.plan.SpecPlugin``,
+    delegates config validation to ``spec_plugin.validate_spec_config(config)``. Otherwise
+    validates the built-in chain algorithm (``"eagle"``).
+    """
+    if model is not None:
+        raw_plugin = getattr(model, "spec_plugin", None)
+        if raw_plugin is not None:
+            target = _unwrap(raw_plugin)
+            if not isinstance(target, SpecPlugin):
+                raise TypeError(
+                    f"model.spec_plugin ({type(target).__name__}) must implement core.contracts.plan.SpecPlugin"
+                )
+            return int(cast(SpecPlugin, raw_plugin).validate_spec_config(config))
     algorithm = config["spec.algorithm"]
     if not algorithm:
         return 0
     if algorithm != "eagle":
-        raise ValueError(f"spec.algorithm = {algorithm!r}: only \"\" (off) and \"eagle\" (the MTP layer drafts)")
+        raise ValueError(
+            f"spec.algorithm = {algorithm!r}: only \"\" (off) and \"eagle\" (built-in chain); "
+            "custom algorithms require model.spec_plugin"
+        )
     steps, topk, tokens = config["spec.num_steps"], config["spec.eagle_topk"], config["spec.num_draft_tokens"]
     if topk != 1:
         raise ValueError(f"spec.eagle_topk = {topk}: only a chain (1) is supported")

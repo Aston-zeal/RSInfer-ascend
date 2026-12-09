@@ -21,8 +21,9 @@ import msgspec
 
 from core.common.ids import ProcId
 from core.contracts.cache import COMMANDS, replies
-from core.contracts.ledger import Admitted, Reserved
+from core.contracts.ledger import Admitted, Ledger, LedgerTierFactory, Reserved
 from core.contracts.state import StateDecl
+from unit.runtime.proxy import ServiceProxy, provision_of
 
 from .cache_client import CacheClient
 from .hierarchy import HierarchicalLedger
@@ -136,11 +137,11 @@ class JointLedger:
 
 
 def check_page_size(declarations: Sequence[StateDecl], page_size: int) -> None:
-    """The ledger counts KV pages of the size the worker's store has (``state.kv.page_size``); a
+    """The ledger counts paged items of the size the worker's store has (``state.kv.page_size``); a
     different size would make it give rows fewer pages than they fill."""
     for d in declarations:
-        if d.kind == "kv.paged" and d.tokens_per_item != page_size:
-            raise ValueError(f"alloc.states has kv.paged pages of {d.tokens_per_item} tokens, the workers' "
+        if d.lifetime == "request" and d.tokens_per_item != page_size:
+            raise ValueError(f"alloc.states has {d.kind} pages of {d.tokens_per_item} tokens, the workers' "
                              f"state.kv.page_size is {page_size}")
 
 
@@ -148,15 +149,21 @@ class Unit:
     def __init__(self, ctx: Any, config: Any) -> None:
         declarations = msgspec.convert(config["alloc.states"], list[StateDecl])
         check_page_size(declarations, config["state.kv.page_size"])
-        if config["alloc.radix_cache"] and config["spec.algorithm"] and \
+        has_slots = any(d.lifetime == "slot" for d in declarations)
+        if config["alloc.radix_cache"] and has_slots and config["spec.algorithm"] and \
                 config["alloc.mamba_track_interval"] < config["spec.num_draft_tokens"]:
-            # A verify step crosses one tracking boundary at most (SGLang's mamba_hook).
+            # A verify step crosses one tracking boundary at most.
             raise ValueError(f"alloc.mamba_track_interval = {config['alloc.mamba_track_interval']} must be at least "
-                             f"spec.num_draft_tokens = {config['spec.num_draft_tokens']} (as SGLang's)")
+                             f"spec.num_draft_tokens = {config['spec.num_draft_tokens']}")
         domains = config["sched.domains"]
         if domains < 1:
             raise ValueError(f"sched.domains = {domains} must be at least 1")
-        tiers = config["hicache.capacity_bytes"] > 0
+        tier_factory = ctx.get("ledger.tier@1")
+        if tier_factory is not None:
+            target = provision_of(tier_factory).target() if isinstance(tier_factory, ServiceProxy) else tier_factory
+            if not isinstance(target, LedgerTierFactory):
+                raise TypeError(f"ledger.tier@1 provider {type(target).__name__} must implement LedgerTierFactory")
+        tiers = config["hicache.capacity_bytes"] > 0 and (tier_factory is None or not tier_factory.enabled)
         if tiers and not config["alloc.radix_cache"]:
             raise ValueError("hicache.capacity_bytes puts host memory under the GPU prefix cache: it needs "
                              "alloc.radix_cache = true")
@@ -167,12 +174,17 @@ class Unit:
         if tiers and (not workers or len(workers) % domains):
             raise ValueError(f"sched.domains = {domains} does not divide the {len(workers)} worker(s) of sched.workers")
 
-        def ledger(domain: int) -> JointLedger | RadixLedger | HierarchicalLedger:
+        def ledger(domain: int) -> Ledger:
             if not config["alloc.radix_cache"]:
-                return JointLedger(declarations)
+                base: Ledger = JointLedger(declarations)
+                if tier_factory is not None and tier_factory.enabled:
+                    return tier_factory.wrap(domain, base, declarations, domains=domains)
+                return base
             radix = RadixLedger(declarations, track_interval=config["alloc.mamba_track_interval"],
                                 max_states_per_path=config["alloc.mamba_max_states_per_path"],
                                 replay_tokens=config["alloc.prefix_replay_tokens"])
+            if tier_factory is not None and tier_factory.enabled:
+                return tier_factory.wrap(domain, radix, declarations, domains=domains)
             if not tiers:
                 return radix
             channels = ctx.get("proc.streams@1")

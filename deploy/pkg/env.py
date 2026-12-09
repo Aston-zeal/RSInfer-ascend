@@ -6,7 +6,7 @@ import importlib.util
 import platform
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 from . import RSINFER_CORE_VERSION
@@ -17,12 +17,11 @@ KNOWN_RUNTIMES = (
     "triton",
     "flashinfer",
     "tilelang",
-    "deep_gemm",
-    "flash_mla",
-    "tile_kernels",
-    "deep_select",
     "mooncake",
 )
+"""Baseline accelerator runtimes probed even before a package catalog is loaded; additional
+package-declared ``compat.python_packages`` are probed dynamically via ``probe_runtime_packages``
+and ``augment_profile_runtimes``."""
 
 
 @dataclass(frozen=True)
@@ -124,6 +123,70 @@ def check_compat(pkg: PackageManifest, profile: TargetProfile) -> CompatCheck:
     return CompatCheck(compatible=not reasons, reasons=tuple(reasons), near_match_score=round(score, 3))
 
 
+def probe_runtime_packages(names: Iterable[str]) -> frozenset[str]:
+    """Return the subset of Python package/module names in ``names`` importable in this interpreter."""
+    found: set[str] = set()
+    for raw in names:
+        mod = raw.strip()
+        if not mod or mod in found:
+            continue
+        try:
+            if importlib.util.find_spec(mod) is not None:
+                found.add(mod)
+        except Exception:  # noqa: BLE001
+            pass
+    return frozenset(found)
+
+
+def profile_matches_local_host(profile: TargetProfile) -> bool:
+    """Whether ``profile`` targets this host's OS and device (safe to probe local Python runtimes)."""
+    if profile.os_name and profile.os_name.lower() != platform.system().lower():
+        return False
+    local_device = "cpu"
+    if profile.device.lower() != "cpu":
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                local_device = "cuda"
+        except Exception:  # noqa: BLE001
+            pass
+    return profile.device.lower() == local_device
+
+
+def augment_profile_runtimes(
+    profile: TargetProfile,
+    packages: Iterable[PackageManifest],
+    *,
+    detect_runtimes: bool = True,
+    without_runtimes: Sequence[str] = (),
+) -> TargetProfile:
+    """Extend ``profile.runtimes`` by probing any ``compat.python_packages`` declared by ``packages``."""
+    if not detect_runtimes:
+        return profile
+    excluded = {r.strip() for r in without_runtimes if r.strip()}
+    candidates = {
+        rt.strip()
+        for pkg in packages
+        for rt in pkg.compat.python_packages
+        if rt.strip() and rt.strip() not in profile.runtimes and rt.strip() not in excluded
+    }
+    if not candidates:
+        return profile
+    detected = probe_runtime_packages(candidates)
+    if not detected:
+        return profile
+    return TargetProfile(
+        rsinfer_version=profile.rsinfer_version,
+        python_version=profile.python_version,
+        os_name=profile.os_name,
+        device=profile.device,
+        arch=profile.arch,
+        cuda_version=profile.cuda_version,
+        runtimes=profile.runtimes | detected,
+    )
+
+
 def probe_environment(
     *,
     device: str | None = None,
@@ -132,6 +195,7 @@ def probe_environment(
     with_runtimes: Sequence[str] = (),
     without_runtimes: Sequence[str] = (),
     detect_runtimes: bool = True,
+    extra_runtimes_to_probe: Sequence[str] = (),
 ) -> TargetProfile:
     """Probe the current host's Python, CUDA/SM arch, and optional accelerator runtimes."""
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
@@ -162,12 +226,7 @@ def probe_environment(
 
     runtimes: set[str] = set()
     if detect_runtimes:
-        for mod in KNOWN_RUNTIMES:
-            try:
-                if importlib.util.find_spec(mod) is not None:
-                    runtimes.add(mod)
-            except Exception:  # noqa: BLE001
-                pass
+        runtimes.update(probe_runtime_packages((*KNOWN_RUNTIMES, *extra_runtimes_to_probe)))
     runtimes.update(r.strip() for r in with_runtimes if r.strip())
     runtimes.difference_update(r.strip() for r in without_runtimes if r.strip())
 

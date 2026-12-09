@@ -4,9 +4,9 @@
 
 - `bin/rsinfer`：便捷入口脚本，按 `RSINFER_PYTHON` → `$VIRTUAL_ENV`/`$CONDA_PREFIX` → 仓库 `.venv` → `uv` → `python3` 自动选择 Python 3.12+ 并调用 `deploy/rsinfer.py`。
 - `rsinfer.py`：主命令行。包含引擎生命周期（`serve` / `status` / `stop` / `sleep` / `wake`）、热改控制面（`control`）、请求（`chat` / `complete`）、随机权重（`checkpoint`）以及模块化包管理（`pkg`）。
-- `pkg/`：模块化包管理器（`rsinfer pkg ...`）。裸核心仓库只包含域无关微内核与通用基础设施，模型（`qwen38`、`ds1017`）、硬件算子库、状态/层单元和可选特性（如 `hicache`）均通过 `pkg install` 安装到独立工作区（`--workspace` / `-w`），再经 `serve <model> --workspace ./ws` 运行。详细用法与 RSI 导出/发布流程见 [../.claude/skills/rsinfer-packages/SKILL.md](../.claude/skills/rsinfer-packages/SKILL.md)。
+- `pkg/`：模块化包管理器（`rsinfer pkg ...`）。裸核心仓库只包含域无关微内核与通用基础设施，模型、硬件算子库、状态/层单元和可选特性（如 `hicache`）均通过 `pkg install` 安装到独立工作区（`--workspace` / `-w`），再经 `serve <model> --workspace ./ws` 运行；安装/解析时会按包清单的 `compat.python_packages` 自动探测本机已装的 Python runtime。详细用法与 RSI 导出/发布流程见 [../.claude/skills/rsinfer-packages/SKILL.md](../.claude/skills/rsinfer-packages/SKILL.md)。
 - `models/hf.py`：各模型包 `recipe.py` 共用的配置读取与截层工具；具体模型配方随模型包安装到 `<workspace>/.rsinfer/packages/<pkg>/recipe.py` 中，按模型目录 `config.json` 自动匹配。多模型工作区安装需显式传 `--allow-multiple-models`，启动时 `serve` 自动按目标模型配方过滤 `WORKER_ONLY` 单元。
-- 引擎进程只从快照和当前 Python 环境 import（节点代理把每个进程的 `PYTHONPATH` 设成快照目录）。第三方 GPU 算子库（FlashInfer、Triton、TileLang、DeepGEMM、FlashMLA、TileKernels、DeepSelect 等）需装进跑引擎的 Python 环境。
+- 引擎进程只从快照和当前 Python 环境 import（节点代理把每个进程的 `PYTHONPATH` 设成快照目录）。模型/算子包所需的第三方 GPU 算子库（如 FlashInfer、Triton、TileLang 或各算子包 `compat.python_packages` 声明的库）需装进跑引擎的 Python 环境。
 
 ## 包管理命令（`rsinfer pkg`）
 
@@ -88,13 +88,13 @@ $A stop
 `serve` 的参数分组见 `$A serve --help`。
 
 
-- `--layers N`：只保留配置里的前 N 层。和完整模型一样，每 4 层里有 1 层全注意力。用于完整模型放不下的时候。
+- `--layers N`：只保留模型配置里的前 N 层（具体截层行为由模型包 `recipe.py` / `deploy/models/hf.py` 决定），用于调试或显存不足场景。
 - 权重：
   - 默认用模型目录里的 `*.safetensors`，也可以用 `--weights` 指定别的目录；
   - `--dummy`，或者目录里没有权重文件时，用 dummy 权重（`initialize_dummy_weights`）。
 - `--tokenizer`：tokenizer 不在模型目录里时用。
 - 显存：
-  - 状态池由 `core.state.holder` 分：`--mem-fraction`（默认 0.85，对应 SGLang 的 `mem_fraction_static`）；`--max-slots`（对应 `max_mamba_cache_size`）可以直接指定 GDN 槽数。
+  - 状态池由 `core.state.holder` 分：`--mem-fraction`（默认 0.85）；`--max-slots` 可直接指定自动分配 slot 池的槽位数（0 表示按 `holder.state_ratio` 自动分配）；`--kv-dtype` 仅在工作区状态单元声明了 `state.kv.dtype` 或显式传参时下发。
   - `--max-rows`：最多同时跑多少个请求（`batch.max_rows`，也是 `sched.max_batch`）。
   - `--max-context`：一个请求最长多少 token，prompt 加输出（`batch.max_context_len`）。
 - `--timeout`（默认 3600 秒）：
@@ -102,15 +102,15 @@ $A stop
   - 前端两次响应之间最长的沉默，也是这个时长。
   - 变更的执行时限（`change.execute_timeout_s`，默认 3600 秒）不会比它短：`wake` 在执行阶段重读权重，启动要多久它就可能要多久。给的值超过 3600 时，执行时限跟着放长。
 - `--overlap`：一步重叠（`sched.overlap`）。
-- `--speculative-algorithm EAGLE`：投机解码，模型的 MTP 层出草稿（`spec.algorithm`，`doc/specs/mtp.md`）；`--speculative-num-steps`、`--speculative-eagle-topk`、`--speculative-num-draft-tokens` 和 SGLang 同名，默认 3、1、4，只支持 topk 1。默认关。
-- `--disable-radix-cache`：关掉前缀缓存（`alloc.radix_cache = false`，和 SGLang 同名）。默认开，照 SGLang 的 radix cache 加 mamba `extra_buffer`（`doc/specs/prefix-cache.md`）；开着时同时在跑的请求数不超过 GDN 槽数除以 5。
-- `--gpus 0,1,2,3`（2026-11-15）：每张卡起一个 worker。每个 worker 跑自己的请求（一个调度域，`sched.domains`）；模型在不在它们之间分由模型族定：DS 1017 把每层的路由专家和 Engram 表按 rank 的顺序分开，所有 worker 每一步一起算（`comm.size`，[../doc/specs/v1-ds1017.md](../doc/specs/v1-ds1017.md) 阶段 3），整个 DS 1017 要 4 张 SM100。
-- `--ranks N`：在一张卡（`--gpu`）或 CPU 上起 N 个 worker，本地试多 rank 用。同一张卡上的 worker 平分 `--mem-fraction`；参照 kernel 的中间结果占显存多，24 GB 的卡上要再把它调小（例如 0.4）。
+- `--speculative-algorithm <ALG>`：投机解码算法（`spec.algorithm`），支持内置链式 `eagle`（含 `nextn` 别名）以及由 `model.spec_plugin` 处理的自定义算法；`--speculative-num-steps`、`--speculative-eagle-topk`、`--speculative-num-draft-tokens` 默认 3、1、4。默认关。
+- `--disable-radix-cache`：关掉前缀缓存（`alloc.radix_cache = false`）。默认开，同时支持纯 paged KV 模型与混合 slot 状态模型。
+- `--gpus 0,1,2,3`：每张卡起一个 worker。每个 worker 跑自己的请求（一个调度域，`sched.domains`）；是否在 rank 之间分片权重与同步通信由模型配方决定。
+- `--ranks N`：在一张卡（`--gpu`）或 CPU 上起 N 个 worker，本地试多 rank 用。同一张卡上的 worker 平分 `--mem-fraction`。
 - `--gpu`：worker 用哪张卡（物理编号）。不给时取 `CUDA_VISIBLE_DEVICES` 的第一张，没设就是 0。节点代理只按拓扑设卡，所以靠 `CUDA_VISIBLE_DEVICES` 选卡时也是经这里生效。
-- `--device cpu`：整个引擎跑在 CPU 上（`tests/scenarios/test_m2a.py` 就是这样跑的）。
+- `--device cpu`：整个引擎跑在 CPU 上（配合 CPU 兼容的参照算子包与小模型）。
 - `--set 键=值`：没有专门参数的配置键，可以重复。
 
-## 跑过的（2026-11-09，当时的命令是 `deploy/qwen38.py serve --model <目录>`）
+## 历史验证记录（2026-11-09 开发笔记，当时入口为旧版 `deploy/qwen38.py`，模型/GPU 测试现已拆入各独立包）
 
 ### CUDA Graph 参数（2026-11-10）
 

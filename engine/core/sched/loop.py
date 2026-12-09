@@ -15,7 +15,7 @@ What is ours (stage2-contract.md §4):
   once its last step retired.
 - **Ranks.** Every rank gets the same plan, its own ``rank`` in the record. A step retires once
   every rank answered it; the tokens are rank 0's, and every rank must have sampled the same.
-- **Domains** (``sched.domains``, doc/specs/v1-ds1017.md stage 3). The ranks are split into
+- **Domains** (``sched.domains``). The ranks are split into
   scheduling domains, one by default. The ranks of a domain are what the line above says. Domains
   hold different requests (data parallel): each has ``max_batch`` rows of its own, a ledger of its
   own (its ranks' stores), and a view of its own for the compose policy, so one domain may compute
@@ -295,11 +295,9 @@ class Scheduler:
         """The ranks of each domain, in order."""
         align = self.ledgers[0].align
         if settings.token_budget % align:
-            # A chunk that does not end its prompt ends on a page (_carry_out): a smaller budget
-            # never computes one. SGLang: chunked_prefill_size must be divisible by page_size.
+            # A chunk that does not end its prompt ends on an aligned page boundary (_carry_out).
             raise ValueError(f"sched.token_budget = {settings.token_budget} must be a multiple of the prefix "
-                             f"cache's page, state.kv.page_size = {align} (as SGLang's "
-                             "chunked_prefill_size), or alloc.radix_cache = false")
+                             f"cache's page_size = {align}, or alloc.radix_cache = false")
         self.table, self.order, self.compose = table, order, compose
         self.requests, self.results = requests, list(results)
         self.plans = [Outbox(w) for w in plans]

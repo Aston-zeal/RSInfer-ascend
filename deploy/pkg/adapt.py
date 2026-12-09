@@ -184,7 +184,7 @@ def create_adapt_scaffold(
         f"2. Update `{pkg_dst / 'package.toml'}` `[compat]` to declare support for `{profile.device}`"
         + (f" / `{profile.arch}`" if profile.arch else "") + " once adapted.",
         "3. Preserve all RSInfer unit contracts (`[provides]`, `[requires]`, `[reads]`, zero cross-unit imports).",
-        "4. Verify numerical parity against `kernels-reference` (or model reference tests) and pass all gates:",
+        "4. Verify numerical parity against the reference kernel/model tests and pass all gates:",
         "```sh",
         *plan_data["verify_commands"],
         "```",

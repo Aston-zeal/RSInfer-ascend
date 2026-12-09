@@ -40,7 +40,7 @@ from core.contracts.cache import block_chain_hashes, checkpoint_key
 from core.contracts.ledger import Admitted, Reserved
 
 from .cache_client import CacheClient
-from .radix import KV, Lease, Node, RadixLedger
+from .radix import Lease, Node, RadixLedger
 
 STATS_EVERY_S = 60.0
 
@@ -210,10 +210,12 @@ class HierarchicalLedger:
         if self.checked.get(request) == seen:
             return False
         self.checked[request] = seen
-        anchor = radix._resolve_match(request, prompt).node
+        match = radix._resolve_match(request, prompt)
+        anchor = match.node
+        matched = match.kv if radix.slot_kind is None else anchor.depth
         limit = len(radix._limit(prompt)) // radix.page
         chain = self._chain(request, prompt, limit)
-        shortest = anchor.depth + self.min_restore_tokens
+        shortest = matched + self.min_restore_tokens
         for pages in range(limit, 0, -1):
             if pages * radix.page < shortest:
                 break
@@ -240,14 +242,16 @@ class HierarchicalLedger:
             self.waits[request] = Wait(self.restoring[key], self.clock(), self.restore_timeout_s)
             return True
         first = anchor.depth // radix.page
-        lease = radix.lease(anchor, pages - first, slot=True)
+        lease = radix.lease(anchor, pages - first, slot=radix.slot_kind is not None)
         if lease is None:  # no room for it now: asked again next time, as an admission would be
             self.checked.pop(request, None)
             return False
-        assert lease.slot is not None
+        restore_items: dict[str, list[int]] = {radix.kv_kind: lease.pages}
+        if radix.slot_kind is not None:
+            assert lease.slot is not None
+            restore_items[radix.slot_kind] = [lease.slot]
         call = self.client.call("restore" if operation == "restore" else "fetch_restore", key=key,
-                                items={KV: lease.pages, radix.slot_kind: [lease.slot]}, block_hashes=chain,
-                                kv_offset=first)
+                                items=restore_items, block_hashes=chain, kv_offset=first)
         self.restores[call] = Restore(key, lease, prompt[:pages * radix.page])
         self.restoring[key] = call
         self.waits[request] = Wait(call, self.clock(), self.restore_timeout_s)
@@ -276,14 +280,16 @@ class HierarchicalLedger:
         radix = self.radix
         if pages is None or radix.stale:
             return
-        anchor = radix._resolve_match(probe.request, probe.prompt).node
-        if pages * radix.page < anchor.depth + self.min_restore_tokens:
+        match = radix._resolve_match(probe.request, probe.prompt)
+        anchor = match.node
+        matched = match.kv if radix.slot_kind is None else anchor.depth
+        if pages * radix.page < matched + self.min_restore_tokens:
             return
         if self._restore(probe.request, probe.prompt, anchor, pages, "fetch_restore"):
             self.stats["fetched"] += 1
 
     def _inserted(self, request: int, node: Node, tokens: Sequence[int]) -> None:
-        if not self.client.synced or node.state is None:
+        if not self.client.synced or (self.radix.slot_kind is not None and node.state is None):
             return  # a host cache not heard from may never answer: its node would stay locked
         h = self.radix.holdings.get(request)
         branching = h is not None and h.branching == len(tokens)
@@ -298,7 +304,8 @@ class HierarchicalLedger:
         radix = self.radix
         for request in [r for r in self.tail if r not in radix.holdings]:
             node, tokens = self.tail.pop(request)
-            if self.client.synced and node.state is not None and radix.tree.match(tokens).node is node:
+            if (self.client.synced and node.alive and (radix.slot_kind is None or node.state is not None)
+                    and radix.tree.match(tokens).node is node):
                 self._backup(request, node, tokens)
         for request in [r for r in self.backed if r not in radix.holdings]:
             del self.backed[request]
@@ -314,8 +321,11 @@ class HierarchicalLedger:
             return
         lease = radix.lease(node)
         assert lease is not None
-        call = self.client.call("backup", key=key, items={KV: radix.tree.pages_to(node), radix.slot_kind: [node.state]},
-                                block_hashes=chain)
+        backup_items: dict[str, list[int]] = {radix.kv_kind: radix.tree.pages_to(node)}
+        if radix.slot_kind is not None:
+            assert node.state is not None
+            backup_items[radix.slot_kind] = [node.state]
+        call = self.client.call("backup", key=key, items=backup_items, block_hashes=chain)
         self.backups[call] = lease
 
     # ---------------------------------------------------------------- bookkeeping

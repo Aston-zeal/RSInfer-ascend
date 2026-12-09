@@ -1,12 +1,9 @@
-"""``worker.comm``: this worker's place in its communication group (``comm.group@1``;
-doc/specs/v1-ds1017.md stage 3). The ranks of a group compute each step together: with expert
-parallelism every rank holds part of each layer's experts, and a token's experts are run by the ranks
-that hold them.
+"""``worker.comm``: this worker's place in its communication group (``comm.group@1``).
+The ranks of a group compute each step together: with expert or tensor parallelism every rank holds
+a shard of each layer, and ranks synchronize through collective operations.
 
-It is ``torch.distributed``, set up as DeepInfer does (``worker/base.py``,
-``parallel_utils/parallel_state.py``, a679bb8): the default group over gloo, found through
-``comm.rendezvous``, and with ``comm.device_backend = nccl`` a group of the same ranks for tensors on
-the cards. DeepInfer's kernel libraries take that ``ProcessGroup`` (``Group.device_group``).
+Uses ``torch.distributed``: the default group over gloo (via ``comm.rendezvous``), and with
+``comm.device_backend = nccl`` a device group over the same ranks (``Group.device_group``).
 
 A process joins once. ``torch.distributed``'s default group is the process's, not this unit's: a
 reload of this unit finds it joined and keeps it, and a change of the group's size or rendezvous
@@ -15,9 +12,9 @@ unloads; a change reloads this unit on every rank at once, so they make the new 
 that dies takes the group with it: the others' next step fails, and the engine has to be started
 again.
 
-``Group.gather`` and ``Group.reduce`` are the two collectives the reference kernels are written
-with (``kernels.ds1017_ep``). Every rank calls them in the same order: a step is one forward on
-every rank, an empty one where a rank has no rows (``model.idle``).
+``Group.gather`` and ``Group.reduce`` provide portable collective primitives for distributed layer
+kernels. Every rank calls collectives in the same order: a step is one forward on every rank, with
+``model.idle`` participating where a rank has no local rows.
 """
 
 from __future__ import annotations
@@ -98,9 +95,8 @@ def join(size: int, rank: int, rendezvous: str, device_backend: str, timeout_s: 
         raise ValueError(f"rank {rank} of a group of comm.size = {size}")
     if device_backend not in BACKENDS:
         raise ValueError(f"comm.device_backend = {device_backend!r}: one of {BACKENDS}")
-    # Every rank is a process that sees its one card as device 0. torch's symmetric memory (the buffer
-    # DeepGEMM's fused MoE kernel shares between the ranks) takes ranks with the same device index for
-    # ranks on one card unless told otherwise; DeepInfer sets the same (deepinfer/__init__.py).
+    # Every worker process sees its assigned card as device 0 via CUDA_VISIBLE_DEVICES.
+    # Allow torch symmetric memory across processes that share local device index 0.
     os.environ.setdefault("TORCH_SYMM_MEM_ALLOW_OVERLAPPING_DEVICES", "1")
     if dist.is_initialized():  # a reload of this unit: the process joined already
         if dist.get_world_size() != size or dist.get_rank() != rank:

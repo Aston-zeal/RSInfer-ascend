@@ -1,18 +1,17 @@
 """``core.state.holder``: the device memory budget of the state kinds (``state.holder@1``).
 
-Sized as SGLang sizes its pools for hybrid GDN models (``mem_fraction_static``,
-``mamba_full_memory_ratio``, ``max_mamba_cache_size``; srt/mem_cache/kv_cache_configurator.py):
+Sizes paged and per-slot state pools jointly from device memory:
 
 - The weights and the state pools together take ``holder.mem_fraction`` of the device; the rest is
   left for activations and the runtime. So the states get ``total * mem_fraction - weights``.
-- The slot kinds (GDN state) get ``r / (1 + r)`` of that, ``r = holder.state_ratio``, or exactly
-  ``holder.max_slots`` slots when set; the paged kinds (KV) get what is left.
-- Every request holds one item of each slot kind, so each slot kind gets the same count; the paged
-  kinds likewise. Each kind's padding item (index 0, ``StateStore``) is paid for too.
+- Kinds explicitly sized via ``fixed_items`` are billed first; remaining slot kinds get
+  ``r / (1 + r)`` of the remaining budget (``r = holder.state_ratio``), or ``holder.max_slots``
+  when set; paged kinds get what is left.
+- Every request holds one item of each auto-sized slot kind, so each gets the same count; auto-sized
+  paged kinds likewise. Each kind's padding item (index 0, ``StateStore``) is paid for too.
 - On a CPU device the states get ``holder.cpu_bytes``: the machine's memory is not the budget.
-- Asleep (``holder.sleep``), every kind gets one item, whatever the budget or the stores' own
-  counts say (``state.kv.pages``, ``state.gdn.slots``): the engine gives its device memory back
-  and serves nothing (the scheduler refuses requests), so one item only keeps the shapes valid.
+- Asleep (``holder.sleep``), every kind gets one item, whatever the budget or explicit counts say:
+  the engine gives its device memory back and serves nothing, so one item keeps shapes valid.
 
 The weights' size is what the model allocated, not a measurement: memory the runtime or another
 library takes is what the remaining ``1 - mem_fraction`` is for.
@@ -48,33 +47,57 @@ class Holder:
         self.asleep = asleep
         self.sizes: dict[str, int] = {}
 
-    def size(self, states: Sequence[StateDecl], weights_bytes: int) -> Mapping[str, int]:
+    def size(
+        self,
+        states: Sequence[StateDecl],
+        weights_bytes: int,
+        *,
+        extra_item_bytes: Mapping[str, int] | None = None,
+        fixed_items: Mapping[str, int] | None = None,
+    ) -> Mapping[str, int]:
         kinds: dict[str, list[StateDecl]] = {}
         for d in states:
             kinds.setdefault(d.kind, []).append(d)
-        per_item = {kind: item_bytes(decls) for kind, decls in kinds.items()}
+        extra = extra_item_bytes or {}
+        fixed = fixed_items or {}
+        for kind, extra_b in extra.items():
+            if extra_b < 0:
+                raise ValueError(f"extra_item_bytes[{kind!r}] must be non-negative, got {extra_b}")
+        for kind, count in fixed.items():
+            if count < 0:
+                raise ValueError(f"fixed_items[{kind!r}] must be non-negative, got {count}")
+        per_item = {kind: item_bytes(decls) + int(extra.get(kind, 0)) for kind, decls in kinds.items()}
         if self.asleep:
             self.sizes = dict.fromkeys(kinds, 1)
             print(f"core.state.holder: asleep (holder.sleep): one item of each of {sorted(kinds)}", file=sys.stderr,
                   flush=True)
             return dict(self.sizes)
-        slot_kinds = [k for k, ds in kinds.items() if ds[0].lifetime == "slot"]
-        paged_kinds = [k for k in kinds if k not in slot_kinds]
         budget = self.cpu_bytes if self.cpu else int(self.device_bytes * self.mem_fraction) - weights_bytes
         budget -= sum(per_item.values())  # the padding item of every kind
+        total_budget = budget
+        sizes: dict[str, int] = {}
+        for kind, count in fixed.items():
+            if kind in kinds and count > 0:
+                sizes[kind] = int(count)
+                budget -= int(count) * per_item[kind]
+        auto_kinds = [k for k in kinds if k not in sizes]
+        slot_kinds = [k for k in auto_kinds if kinds[k][0].lifetime == "slot"]
+        paged_kinds = [k for k in auto_kinds if k not in slot_kinds]
         slot_bytes = sum(per_item[k] for k in slot_kinds)
         page_bytes = sum(per_item[k] for k in paged_kinds)
         slots = 0
         if slot_kinds:
-            slots = self.max_slots or int(budget * self.state_ratio / (1 + self.state_ratio)) // slot_bytes
-        pages = (budget - slots * slot_bytes) // page_bytes if paged_kinds else 0
-        if (slot_kinds and slots < 1) or (paged_kinds and pages < 1):
+            slot_budget = int(budget * self.state_ratio / (1 + self.state_ratio)) if paged_kinds else budget
+            slots = self.max_slots or slot_budget // slot_bytes
+        remaining = budget - slots * slot_bytes
+        pages = remaining // page_bytes if paged_kinds else 0
+        if (slot_kinds and slots < 1) or (paged_kinds and pages < 1) or remaining < 0:
             source = "holder.cpu_bytes" if self.cpu else (
                 f"{self.mem_fraction} of {self.device_bytes / 2**30:.1f} GiB less {weights_bytes / 2**30:.2f} GiB of weights")
-            raise RuntimeError(f"the states do not fit: {budget / 2**30:.2f} GiB for them ({source}); a slot takes "
+            raise RuntimeError(f"the states do not fit: {total_budget / 2**30:.2f} GiB for them ({source}); a slot takes "
                                f"{slot_bytes / 2**20:.1f} MiB, a page {page_bytes / 2**10:.1f} KiB")
-        self.sizes = {**{k: slots for k in slot_kinds}, **{k: pages for k in paged_kinds}}
-        print(f"core.state.holder: {budget / 2**30:.2f} GiB for states: "
+        self.sizes = {**sizes, **{k: slots for k in slot_kinds}, **{k: pages for k in paged_kinds}}
+        print(f"core.state.holder: {total_budget / 2**30:.2f} GiB for states: "
               + ", ".join(f"{k} {n} ({n * per_item[k] / 2**30:.2f} GiB)" for k, n in self.sizes.items()),
               file=sys.stderr, flush=True)
         return dict(self.sizes)
