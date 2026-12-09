@@ -42,8 +42,8 @@ HOSTS = ("host-a", "host-b")
 SCHED = ProcId(HostId("host-a"), "sched", 0)
 WORKERS = [ProcId(HostId("host-a"), "worker", 0), ProcId(HostId("host-b"), "worker", 1)]
 CAPACITY = {"kv.paged": 600, "gdn.slots": 8}
-SCHED_UNITS = ["sched.reqs", "core.state.alloc", "policies.fcfs", "policies.prefill_first", "core.sched"]
-KEEP = {*SCHED_UNITS, "worker.batch", "state.kv_paged", "core.state.holder", "executors.pytorch", "state.host_cache",
+SCHED_UNITS = ["sched.reqs", "core.state.alloc", "schedfix.order", "schedfix.compose", "core.sched"]
+KEEP = {*SCHED_UNITS, "worker.batch", "core.state.holder", "executors.pytorch",
         "core.worker"}
 """The repo's units outside the control plane that the workspace keeps (no frontend, no kernels):
 the scheduler host's, and the worker units that declare the keys the scheduler (and those units)

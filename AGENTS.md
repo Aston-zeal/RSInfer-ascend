@@ -4,6 +4,8 @@
 
 **动手前先读 [`.claude/skills/rsinfer/SKILL.md`](.claude/skills/rsinfer/SKILL.md)**：东西在哪（目录地图），以及怎么在跑着的引擎上热改（Claude Code 会把它当 skill 自动加载）。
 
+**涉及模块化包管理（`core + packages`、工作区安装/校验/导出/发布、`pkg adapt` 跨硬件适配或自建仓库）时，读 [`.claude/skills/rsinfer-packages/SKILL.md`](.claude/skills/rsinfer-packages/SKILL.md)**。
+
 ## 框架改动
 
 - 做单元、模型、kernel、部署或文档任务时，优先在对应实现中完成。框架本体的边界以 `engine/framework.toml` 为准；不要顺手修改框架里的注释、诊断文案、格式或做无关重构。

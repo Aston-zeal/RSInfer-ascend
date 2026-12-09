@@ -22,7 +22,7 @@ description: Working in the RSInfer repository - where each component, unit, tes
 | `pyproject.toml`、`uv.lock` | 依赖与 pytest / pyright 配置 |
 | `third_party/` | `aka`（Atrex Kernel Agent SDK 子模块，详见 `optimize-kernels-with-aka` skill） |
 | `.claude/skills/rsinfer/SKILL.md` | 本文件：目录地图与热改开发。Claude Code 按 skill 自动加载，其他 agent 照 AGENTS.md 的指引读它。用户同意为它新开 `.claude/` |
-| `deploy/` | 部署工具，不属于 pytest，用户同意为它新开这个顶层目录。`rsinfer.py`：命令行，在一台机器上起引擎、看状态、停、睡和醒（`serve` / `status` / `stop` / `sleep` / `wake`），改跑着的引擎（`control`，即控制面客户端），发请求（`chat` / `complete`），生成测试用的 checkpoint（`checkpoint`）；`serve_ds1017.sh`：DS1017 4×SM100 一键启动与热改封装（自动匹配多版本 CUDA 与 `nvidia.cu13` `CPATH`）；`models/`：每个模型家族一个 recipe（`qwen38.py`、`ds1017.py` 及共用工具 `hf.py`），按 `config.json` 选；说明见 `deploy/README.md`；在 pyright 的范围内 |
+| `deploy/` | 部署与包管理工具，不属于 pytest，用户同意为它新开这个顶层目录。`bin/rsinfer`：便捷启动脚本；`rsinfer.py`：主命令行（`serve` / `status` / `stop` / `sleep` / `wake` / `control` / `chat` / `complete` / `checkpoint` / `pkg`）；`pkg/`：模块化包管理器（详见 [`rsinfer-packages` skill](../rsinfer-packages/SKILL.md)）；`models/hf.py`：各模型包 `recipe.py` 共用的 HF 配置读取与截层工具；说明见 `deploy/README.md`；在 pyright 的范围内 |
 
 ### `engine/`
 
@@ -64,6 +64,8 @@ description: Working in the RSInfer repository - where each component, unit, tes
 
 worker 里的执行层单元（阶段 2，eager 和 TP1 decode graph，`stage2-contract.md` §6）：
 
+> **模块化包拆分说明**：当前仓库的 `engine/` 为裸核心底座（框架本体 + 控制面 + 调度/前端/通用执行器与存储骨架）。下表中具体的模型（`models.qwen38`、`models.ds1017`）、硬件算子库（`kernels.{reference,torch_graph,triton,flashinfer,cuda,ds1017,tilelang,deepinfer}`）、层/策略/状态扩展单元与可选特性（`state.host_cache` / `hicache`）均作为独立包托管在外部包仓库（如 `open-agent-infra/rsinfer-packages`），通过 `deploy/bin/rsinfer pkg install <pkg> -w ./ws` 装配进工作区 `<ws>/engine/` 后再启动服务。详见 [`.claude/skills/rsinfer-packages/SKILL.md`](../rsinfer-packages/SKILL.md)。
+
 | 路径 | 内容 |
 |---|---|
 | `engine/core/kernels/` | kernel 目录 `core.kernels`（`kernels.catalog@1`）：登记 definition 和 solution，按 shape 和平台能力选，没有合适的就用参照实现；`select(capture=True)` 给从 graph 回放的步选可捕获的 solution |
@@ -98,12 +100,10 @@ worker 里的执行层单元（阶段 2，eager 和 TP1 decode graph，`stage2-c
 
 每个单元目录下有一份 `unit.toml`。将来的单元（调度策略、KV cache、模型等）也放在 `engine/` 下，同样不列进 `framework.toml`。
 
-需要在 SM100 上跑 DS1017 端到端基准（Official Prefill / Decode、AgentX）时，见 [`tests/gpu/ds1017_bench/README.md`](../../../tests/gpu/ds1017_bench/README.md)；直接起停 4×SM100 服务与热改可用 [`deploy/serve_ds1017.sh`](../../../deploy/serve_ds1017.sh)。
-
-**两族模型**（2026-11-14）：`models.qwen38` 和 `models.ds1017` 都提供 `model@1`，一个 worker 只能装一族。
-- `deploy/rsinfer.py` 按 `config.json` 选配方（`deploy/models/qwen38.py`、`ds1017.py`），在拓扑里把 worker 的单元列出来，去掉另一族独有的（配方的 `WORKER_ONLY`）；`control apply --source` / `check --source` 会按新工作区重算这份名单并随变更带上更新后的拓扑，新增或删除 worker 单元照常生效。绕过 `rsinfer.py` 直接用 `core.control.client` 或自己写拓扑时也要自己维护名单，否则两个模型单元都会被装进去。
+**两族模型**（2026-11-14）：`models.qwen38` 和 `models.ds1017` 都提供 `model@1`，一个 worker 只能装一族（默认单工作区装单模型；如需同工作区安装多模型，需传 `--allow-multiple-models`）。
+- `deploy/rsinfer.py` 按 `config.json` 从工作区已安装的模型包里发现配方（`<ws>/.rsinfer/packages/<pkg>/recipe.py`），在拓扑里把 worker 的单元列出来，去掉另一族独有的（配方的 `WORKER_ONLY`）；`control apply --source ./ws` / `check --source ./ws` 会按新工作区重算这份名单并随变更带上更新后的拓扑，新增或删除 worker 单元照常生效。绕过 `rsinfer.py` 直接用 `core.control.client` 或自己写拓扑时也要自己维护名单，否则两个模型单元都会被装进去。
 - `core.plan` 和 `executors.pytorch` 不再写死 Qwen 的状态种类和层：backend 和存储从模型拿（`model.backends`、`model.stores`）。
-- DS 的随机 checkpoint：`deploy/rsinfer.py checkpoint --config <含 config.json 的目录> --out <目录>`，格式和真 checkpoint 一样。
+- DS 的随机 checkpoint：`./deploy/bin/rsinfer checkpoint --workspace ./ws --config <含 config.json 的目录> --out <目录>`，格式和真 checkpoint 一样。
 
 **多个 worker**（2026-11-15，[doc/specs/v1-ds1017.md](../../../doc/specs/v1-ds1017.md) 阶段 3）：`rsinfer serve --gpus 0,1,2,3` 每张卡起一个 worker，`--ranks N` 在一张卡（或 CPU）上起 N 个（本地试多 rank 用）。
 - 每个 worker 是一个调度域（`sched.domains`），跑自己的请求。
@@ -195,19 +195,21 @@ AGENTS.md 规定默认这样开发：把引擎拉起来，改完用 `apply` 生�
 
 按这次要改、要看的东西起，需要什么就起什么。下面只是几个例子，没有推荐的哪一种：
 
-- 用 `deploy/rsinfer.py`（说明在 `deploy/README.md`）在一台机器上起整个引擎：前端、调度宿主、一个或多个 worker。下面 `A="uv run python deploy/rsinfer.py"`（GPU 环境不是 uv 管时换成该环境的 `python`）：
-  - 真权重，在后台跑：`$A serve <模型目录> --detach`，引擎起来就返回；不加 `--detach` 就在前台跑到 Ctrl-C；
-  - 4×SM100 上跑完整 DS1017（DP4/EP4，自动对齐多版本 CUDA 与 `nvidia.cu13` `CPATH`）：
+- 用 `./deploy/bin/rsinfer`（或 `python deploy/rsinfer.py`，说明见 `deploy/README.md` 与 `rsinfer-packages` skill）先装包再起引擎：
+  - 先装配工作区：`./deploy/bin/rsinfer pkg install qwen38 -w ./ws --mode copy`（或 `ds1017`）；
+  - 真权重，在后台跑：`./deploy/bin/rsinfer serve <模型目录> --workspace ./ws --detach`，引擎起来就返回；不加 `--detach` 就在前台跑到 Ctrl-C；
+  - 4×SM100 上跑完整 DS1017（DP4/EP4）：
     ```sh
-    ./deploy/serve_ds1017.sh serve --model /path/to/DeepSeek-V4.1-Flash-1017 --gpus 0,1,2,3
-    ./deploy/serve_ds1017.sh status
-    ./deploy/serve_ds1017.sh chat "Hello"
-    ./deploy/serve_ds1017.sh control apply --source . --dry-run
-    ./deploy/serve_ds1017.sh control apply --source . --intent "hot edit on live DS1017"
-    ./deploy/serve_ds1017.sh stop
+    ./deploy/bin/rsinfer pkg install ds1017 -w ./ws-ds --mode copy
+    ./deploy/bin/rsinfer serve /path/to/DeepSeek-V4.1-Flash-1017 --workspace ./ws-ds --gpus 0,1,2,3 --cuda-graph auto --detach
+    ./deploy/bin/rsinfer status
+    ./deploy/bin/rsinfer chat "Hello"
+    ./deploy/bin/rsinfer control apply --source ./ws-ds --dry-run
+    ./deploy/bin/rsinfer control apply --source ./ws-ds --intent "hot edit on live DS1017"
+    ./deploy/bin/rsinfer stop
     ```
   - 只要前几层、dummy 权重（仅 Qwen3.8）：再加 `--layers N --dummy`；
-  - 整个引擎跑在 CPU 上：加 `--device cpu`，模型可以用 `$A checkpoint` 生成的小随机模型（`tests/scenarios/test_m2a.py` 就是这样起的）；
+  - 整个引擎跑在 CPU 上：加 `--device cpu`，模型可以用 `./deploy/bin/rsinfer checkpoint --workspace ./ws ...` 生成的小随机模型；
   - 没有专门参数的配置键：`--set 键=值`（值按 JSON 解析，解析不了就当字符串）。
 - 直接用控制面，起任意拓扑和单元组合（单机时 `--spawn-agents` 在本机给拓扑里每台主机起节点代理）：
 

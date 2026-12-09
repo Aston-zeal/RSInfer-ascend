@@ -1,0 +1,8 @@
+[unit]
+id = "schedfix.order"
+kind = "logic"
+process = ["sched"]
+entry = "schedfix.order.unit:Unit"
+
+[provides]
+services = ["policy.order@1"]

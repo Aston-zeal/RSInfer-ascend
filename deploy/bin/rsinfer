@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Thin CLI launcher for RSInfer (`rsinfer pkg ...`, `rsinfer serve ...`, etc.)
+# Keeps pyproject.toml `[tool.uv] package = false` intact so engine/ is never put on sys.path.
+set -euo pipefail
+
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+while [ -L "$SCRIPT_PATH" ]; do
+  SCRIPT_DIR="$(cd -P "$(dirname "$SCRIPT_PATH")" && pwd)"
+  LINK_TARGET="$(readlink "$SCRIPT_PATH")"
+  case "$LINK_TARGET" in
+    /*) SCRIPT_PATH="$LINK_TARGET" ;;
+    *)  SCRIPT_PATH="$SCRIPT_DIR/$LINK_TARGET" ;;
+  esac
+done
+REPO_ROOT="$(cd -P "$(dirname "$SCRIPT_PATH")/../.." && pwd)"
+
+is_py312() {
+  "$1" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)" 2>/dev/null
+}
+
+if [ -n "${RSINFER_PYTHON:-}" ]; then
+  exec "$RSINFER_PYTHON" "$REPO_ROOT/deploy/rsinfer.py" "$@"
+elif [ -n "${VIRTUAL_ENV:-}" ] && [ -x "${VIRTUAL_ENV}/bin/python" ] && is_py312 "${VIRTUAL_ENV}/bin/python"; then
+  exec "${VIRTUAL_ENV}/bin/python" "$REPO_ROOT/deploy/rsinfer.py" "$@"
+elif [ -n "${CONDA_PREFIX:-}" ] && [ -x "${CONDA_PREFIX}/bin/python" ] && is_py312 "${CONDA_PREFIX}/bin/python"; then
+  exec "${CONDA_PREFIX}/bin/python" "$REPO_ROOT/deploy/rsinfer.py" "$@"
+elif [ -x "$REPO_ROOT/.venv/bin/python" ] && is_py312 "$REPO_ROOT/.venv/bin/python"; then
+  exec "$REPO_ROOT/.venv/bin/python" "$REPO_ROOT/deploy/rsinfer.py" "$@"
+elif command -v uv >/dev/null 2>&1; then
+  exec uv run --project "$REPO_ROOT" python "$REPO_ROOT/deploy/rsinfer.py" "$@"
+elif command -v python3 >/dev/null 2>&1; then
+  if ! is_py312 python3; then
+    VER="$(python3 --version 2>&1 || echo unknown)"
+    echo "error: RSInfer requires Python >= 3.12 (found ${VER}). Activate a Python 3.12+ virtualenv, install uv, or set RSINFER_PYTHON=/path/to/python3.12." >&2
+    exit 1
+  fi
+  exec python3 "$REPO_ROOT/deploy/rsinfer.py" "$@"
+else
+  echo "error: no Python 3.12+ interpreter found. Activate a virtualenv, install uv, or set RSINFER_PYTHON." >&2
+  exit 1
+fi
