@@ -14,6 +14,8 @@ archives and emits a fully static directory tree compatible with :class:`deploy.
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import html
 import json
 import shutil
@@ -188,8 +190,9 @@ def build_static_registry(
 
     # Validate merged relative artifacts exist BEFORE mutating anything on disk.
     pending_copies: list[tuple[Path, Path]] = []
-    if merge_base_dir is not None and merge_base_dir != out:
-        for recs in grouped.values():
+    merged_art_paths: dict[tuple[str, str, str], Path] = {}
+    if merge_base_dir is not None:
+        for pkg_name, recs in grouped.items():
             for rec in recs:
                 art_path = str(rec.get("artifact_path") or "").strip()
                 if not art_path or art_path.lower().startswith(("http://", "https://")):
@@ -203,7 +206,10 @@ def build_static_registry(
                     raise FileNotFoundError(
                         f"merged release {rec.get('name')}@{rec.get('version')} references missing artifact {src_art}"
                     )
-                if not dst_art.is_file():
+                merged_art_paths[
+                    (pkg_name, str(rec.get("version") or ""), str(rec.get("variant_key") or ""))
+                ] = src_art
+                if merge_base_dir != out and not dst_art.is_file():
                     pending_copies.append((src_art, dst_art))
 
     now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -230,17 +236,40 @@ def build_static_registry(
             content_digest = packed_pkg.content_digest()
 
             bucket = grouped.setdefault(packed_pkg.name, [])
+            preserved_existing = False
+            new_tar_sha = hashlib.sha256(gzip.decompress(tar_bytes)).hexdigest()
             for prev in bucket:
                 if prev.get("version") == packed_pkg.version and prev.get("variant_key") == variant_key:
                     prev_dig = str(prev.get("content_digest") or "")
                     prev_sha = str(prev.get("sha256") or "")
-                    # Match either canonical content_digest (16-char) or tarball sha256.
                     if prev_dig and prev_dig != content_digest and (not prev_sha or prev_sha != sha256):
                         raise ValueError(
                             f"immutable release conflict for {packed_pkg.name}@{packed_pkg.version} "
                             f"[{variant_key}]: existing digest {prev_dig[:12]} != new {content_digest[:12]} "
                             "(bump version before rebuilding with --merge-index)"
                         )
+                    prev_art = merged_art_paths.get((packed_pkg.name, packed_pkg.version, variant_key))
+                    if prev_art is not None:
+                        prev_tar_sha = hashlib.sha256(gzip.decompress(prev_art.read_bytes())).hexdigest()
+                        if prev_tar_sha != new_tar_sha:
+                            raise ValueError(
+                                f"immutable release conflict for {packed_pkg.name}@{packed_pkg.version} "
+                                f"[{variant_key}]: archived contents changed "
+                                f"(tar sha256 {prev_tar_sha[:12]} != {new_tar_sha[:12]}; "
+                                "bump version before rebuilding with --merge-index)"
+                            )
+                    elif not prev_dig and prev_sha and prev_sha != sha256:
+                        raise ValueError(
+                            f"immutable release conflict for {packed_pkg.name}@{packed_pkg.version} "
+                            f"[{variant_key}]: existing sha256 {prev_sha[:12]} != new {sha256[:12]} "
+                            "(bump version before rebuilding with --merge-index)"
+                        )
+                    # Unchanged immutable release: preserve original metadata, sha256, and tarball untouched.
+                    preserved_existing = True
+                    break
+
+            if preserved_existing:
+                continue
 
             record: dict[str, Any] = {
                 "name": packed_pkg.name,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import getpass
+import gzip
 import hashlib
 import io
 import json
@@ -203,7 +204,10 @@ def pack_package(pkg_dir: Path, *, version_override: str = "") -> tuple[bytes, s
     parse_version(pkg.version)
 
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=6) as tf:
+    with (
+        gzip.GzipFile(filename="", mode="wb", fileobj=buf, compresslevel=6, mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w") as tf,
+    ):
         files: list[Path] = []
         for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
             dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS and not d.startswith("."))
