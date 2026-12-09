@@ -11,8 +11,8 @@ services = ["state.holder@1"]
 drain_on_reload = false
 
 [config]
-"holder.mem_fraction" = { type = "float", default = 0.85, binding = "startup", doc = "Share of the device for the weights and the state pools (SGLang's mem_fraction_static); the rest is for activations and the runtime." }
-"holder.state_ratio" = { type = "float", default = 0.9, binding = "startup", doc = "GDN state memory to KV memory (SGLang's mamba_full_memory_ratio)." }
-"holder.max_slots" = { type = "int", default = 0, binding = "startup", doc = "GDN slots, if set (SGLang's max_mamba_cache_size); 0: by state_ratio." }
+"holder.mem_fraction" = { type = "float", default = 0.85, binding = "startup", doc = "Share of device memory reserved for weights and state pools; the rest is left for activations and runtime." }
+"holder.state_ratio" = { type = "float", default = 0.9, binding = "startup", doc = "Memory ratio of auto-sized slot state pools to paged KV pools." }
+"holder.max_slots" = { type = "int", default = 0, binding = "startup", doc = "Explicit slot count for auto-sized slot pools; 0 sizes by holder.state_ratio." }
 "holder.cpu_bytes" = { type = "int", default = 1073741824, binding = "startup", doc = "Memory for the state pools on a CPU device." }
 "holder.sleep" = { type = "bool", default = false, binding = "startup", doc = "Asleep: the worker gives its device memory back (weights, state pools, decode graphs) and the scheduler refuses requests; false again loads the weights from the checkpoint. Like vLLM's sleep mode and SGLang's release_memory_occupation." }

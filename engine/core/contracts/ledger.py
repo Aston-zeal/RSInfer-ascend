@@ -13,7 +13,7 @@ ledger per domain, ``ledger.domains@1``, a list of these; every one of them is t
 """
 
 from collections.abc import Mapping, Sequence
-from typing import NamedTuple, Protocol
+from typing import Any, NamedTuple, Protocol, runtime_checkable
 
 
 class Admitted(NamedTuple):
@@ -93,7 +93,7 @@ class Ledger(Protocol):
         """``step`` computes the request's input up to position ``upto`` (exclusive). ``None``: what
         it needs is not there, and what ``step`` took for the request is given back at once (as
         ``cancel``). ``speculative``: a decode step that verifies drafts (doc/specs/mtp.md): it
-        writes up to ``upto`` at most, advances by what is accepted (``retire``), and a GDN state it
+        writes up to ``upto`` at most, advances by what is accepted (``retire``), and any recurrent slot state it
         keeps for the prefix cache is at the boundary it crosses, if any (``StateTrack`` ``upto -grid``)."""
         ...
 
@@ -147,4 +147,20 @@ class Ledger(Protocol):
     @property
     def pending(self) -> bool:
         """Copies or transfers with the lower tiers in flight: a change waits for them."""
+        ...
+
+
+@runtime_checkable
+class LedgerTierFactory(Protocol):
+    """Optional multi-tier ledger extension (``ledger.tier@1``) provided by feature packages.
+
+    Allows tiered cache packages to wrap ``core.state.alloc``'s base ledger without hardcoding
+    feature-specific config keys or clients inside core allocation.
+    """
+
+    @property
+    def enabled(self) -> bool: ...
+
+    def wrap(self, domain: int, base: Ledger, declarations: Sequence[Any], *, domains: int) -> Ledger:
+        """Wrap ``base`` for scheduling domain ``domain`` and return a ``Ledger``."""
         ...

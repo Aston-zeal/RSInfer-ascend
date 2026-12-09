@@ -19,9 +19,8 @@ next plan while the device runs this one (one step of overlap, stage2-contract.m
 
 A plan without rows is a step in which this rank's scheduling domain has nothing to run while
 another has (``sched.domains``): the delta is applied and nothing is sampled. A model whose ranks
-compute each step together (``model.idle``: expert parallelism, doc/specs/v1-ds1017.md stage 3) takes
-part in it without rows, also when the plan is refused (``Resync``): the other ranks wait for this
-one in every layer.
+compute each step together (``model.idle``, e.g. expert parallelism) takes part in it without rows,
+also when the plan is refused (``Resync``): the other ranks wait for this one in every layer.
 
 The model's stores are attached to the host tier of the prefix cache (``state.host_cache@1``) while
 this unit is loaded; the worker loop lets it work through ``poll_cache`` and ``quiesce_cache``.
@@ -30,7 +29,7 @@ this unit is loaded; the worker loop lets it work through ``poll_cache`` and ``q
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -38,10 +37,16 @@ import torch
 
 from core.contracts.cache import HostCache
 from core.contracts.columns import Column
-from core.contracts.plan import Plan, PlanKey, PlanService
+from core.contracts.plan import Plan, PlanKey, PlanService, SpecDecodeContext, SpecPlugin
 from core.contracts.records import BatchPlan, Capacity, Resync, RowDelta, Sampled, StateOps, StepStats
+from core.contracts.storage import StoreAttachContext, StoreAttachment
 from executors.pytorch.spec import Speculative, spec_draft_tokens
 from platforms.base import StaleGraph
+from unit.runtime.proxy import ServiceProxy, provision_of
+
+
+def _unwrap(obj: Any) -> Any:
+    return provision_of(obj).target() if isinstance(obj, ServiceProxy) else obj
 
 
 def on_device(values: torch.Tensor, device: torch.device) -> torch.Tensor:
@@ -162,12 +167,20 @@ class PyTorchExecutor:
 
     def __init__(self, platform: Any, batch: Any, plans: PlanService, sampler: Any, stores: dict[str, Any],
                  spec: Speculative | None = None, idle: Callable[[], None] | None = None,
-                 stepped: Callable[[], None] | None = None, cache: HostCache | None = None) -> None:
+                 stepped: Callable[[], None] | None = None, cache: HostCache | StoreAttachment | None = None,
+                 *, spec_plugin: SpecPlugin | None = None,
+                 spec_track_kinds: Sequence[str] | None = None) -> None:
         self.platform, self.batch, self.plans, self.sampler, self.stores = platform, batch, plans, sampler, stores
         self.cache = cache
         """The host tier of the prefix cache (``state.host_cache@1``), attached to ``stores``."""
         self.spec = spec
-        """Speculation (doc/specs/mtp.md); ``None`` off."""
+        """Built-in chain speculation (doc/specs/mtp.md); ``None`` off."""
+        self.spec_plugin = spec_plugin
+        """Optional model-owned ``SpecPlugin``; ``None`` when unused."""
+        self.spec_track_kinds: tuple[str, ...] | None = (
+            tuple(spec_track_kinds) if spec_track_kinds is not None else None
+        )
+        """Slot state kinds to collect ``StateTrack`` records from during speculative decode."""
         self.idle = idle
         """The model's part in a step this rank has no rows in (``model.idle``); ``None``: none."""
         self.stepped = stepped
@@ -211,7 +224,9 @@ class PyTorchExecutor:
 
     def submit(self, epoch: int, delta: RowDelta, plan: BatchPlan, state: StateOps) -> Step | Resync:
         start = time.perf_counter()
-        if self.spec is not None:
+        if self.spec_plugin is not None:
+            self.spec_plugin.settle()
+        elif self.spec is not None:
             self.spec.settle()  # where the last verify left its rows (waits for it, not for its draft extend)
         elif plan.draft_tokens:
             raise ValueError("a speculative plan reached a worker with speculation off (spec.algorithm)")
@@ -223,8 +238,9 @@ class PyTorchExecutor:
             if self.idle is not None:
                 self.idle()  # the step runs on the other ranks, which compute it with this one
             return Resync(reason)
-        # A speculative step picks its plans itself (PlanService.verify), after the rows' positions.
-        chosen, eager = self._plans(plan) if self.spec is None else (self.plans.get(PlanKey("prefill", 0)),) * 2
+        # A speculative step picks its plans itself (PlanService.verify / SpecPlugin), after the rows' positions.
+        spec_active = self.spec is not None or self.spec_plugin is not None
+        chosen, eager = self._plans(plan) if not spec_active else (self.plans.get(PlanKey("prefill", 0)),) * 2
         last_token = self.batch.binding.buffers()["last_token"]
         device = last_token.device
         begin = self._mark(device)
@@ -265,15 +281,15 @@ class PyTorchExecutor:
         positions = [int(p) for p in plan.positions.values()]
         sample_at: list[int] | None = None
         sample_mask: list[bool] | None = None
-        if self.spec is None and plan.phase != "decode" and len(plan.next_tokens):
+        if self.spec is None and self.spec_plugin is None and plan.phase != "decode" and len(plan.next_tokens):
             sample_mask = [int(token) < 0 for token in plan.next_tokens.values()]
             if not all(sample_mask):
                 sample_at = [i for i, wanted in enumerate(sample_mask) if wanted]
             else:
                 sample_mask = None
 
-        # mamba_clear_indices: a row that starts from position 0 has no state yet (its conv runs
-        # without an initial state); a row restored from a snapshot or continuing keeps its items.
+        # Clear initial state slots for rows starting from position 0 unless restored from a
+        # snapshot; continuing rows keep their items.
         restored = {(c.kind, int(d)) for c in state.copy if c.when == "before" for d in c.dst.values()}
         # A from_previous row goes on from its last step: with speculation its plan position is only
         # where it is at least, 0 while its prefill is still in flight (doc/specs/mtp.md).
@@ -360,9 +376,16 @@ class PyTorchExecutor:
             last_index = on_device(last, device)
 
         counts: torch.Tensor | None = None
-        if self.spec is not None and plan.phase == "decode":
-            next_token_ids, _, done = self.spec.decode(plan, rows, positions, input_ids,
-                                                            self.batch.track("gdn.slots"))
+        if self.spec_plugin is not None and plan.phase == "decode":
+            spec_ctx = SpecDecodeContext(self.batch, plan, rows, positions, input_ids, self._spec_track())
+            next_token_ids, _, done = self.spec_plugin.step_decode(spec_ctx)
+            counts, logits = done.lengths, next_token_ids
+        elif self.spec_plugin is not None:
+            next_token_ids, logits = self.spec_plugin.prefill(
+                plan, rows, num_tokens, positions, input_ids, pos, last_index
+            )
+        elif self.spec is not None and plan.phase == "decode":
+            next_token_ids, _, done = self.spec.decode(plan, rows, positions, input_ids, self._spec_track())
             counts, logits = done.lengths, next_token_ids
         elif self.spec is not None:
             next_token_ids, logits = self.spec.prefill(plan, rows, num_tokens, positions, input_ids, pos, last_index)
@@ -416,6 +439,20 @@ class PyTorchExecutor:
                              "no state was changed")
         return (self.plans.get(PlanKey(phase, min(fits))) if fits else eager), eager
 
+    def _spec_track(self) -> tuple[list[int], list[int], list[int]]:
+        """Collect ``StateTrack`` entries across the model's declared slot kinds."""
+        kinds = self.spec_track_kinds if self.spec_track_kinds is not None else tuple(self.stores)
+        t_rows: list[int] = []
+        t_dst: list[int] = []
+        t_upto: list[int] = []
+        for kind in kinds:
+            r, d, u = self.batch.track(kind)
+            if r:
+                t_rows.extend(r)
+                t_dst.extend(d)
+                t_upto.extend(u)
+        return t_rows, t_dst, t_upto
+
     def _copies(self, state: StateOps, when: str) -> None:
         for c in state.copy:
             if c.when == when:
@@ -427,12 +464,15 @@ class Unit:
         model = ctx.use("model@1")
         stores = dict(model.stores)  # every kind the model's layers store
         batch, plans, sampler = ctx.use("worker.batch@1"), ctx.use("plan@1"), ctx.use("layers.sampler@1")
-        draft_tokens = spec_draft_tokens(config)
+        draft_tokens = spec_draft_tokens(config, model)
+        raw_plugin = getattr(model, "spec_plugin", None)
+        spec_plugin: SpecPlugin | None = cast(SpecPlugin, raw_plugin) if (draft_tokens and raw_plugin is not None) else None
         spec = None
-        if draft_tokens:
+        if draft_tokens and spec_plugin is None:
             if not getattr(model, "draft_tokens", 0):
                 raise ValueError(f"spec.algorithm = {config['spec.algorithm']!r}: the model drafts no tokens")
             spec = Speculative(plans, batch, sampler, draft_tokens, model.hidden_size, model.dtype)
+        spec_track_kinds = tuple(dict.fromkeys(d.kind for d in model.assembly.states if d.lifetime == "slot"))
         eager_idle = getattr(model, "idle", None)
         replay_idle = getattr(plans, "replay_idle", None)
 
@@ -440,9 +480,15 @@ class Unit:
             if eager_idle is not None and (replay_idle is None or not replay_idle()):
                 eager_idle()
 
-        cache = cast(HostCache | None, ctx.get("state.host_cache@1"))
+        cache = ctx.get("state.host_cache@1")
         executor = PyTorchExecutor(ctx.platform, batch, plans, sampler, stores, spec,
-                                   idle if eager_idle is not None else None, getattr(model, "stepped", None), cache)
+                                   idle if eager_idle is not None else None, getattr(model, "stepped", None), cache,
+                                   spec_plugin=spec_plugin, spec_track_kinds=spec_track_kinds)
         if cache is not None:
-            ctx.effect(lambda: cache.attach_stores(stores, model.assembly.states, executor.synchronize), label="host cache")
+            if isinstance(_unwrap(cache), StoreAttachment):
+                attach_ctx = StoreAttachContext(stores, model.assembly.states, executor.synchronize)
+                ctx.effect(lambda: cache.attach(attach_ctx), label="host cache")
+            else:
+                ctx.effect(lambda: cache.attach_stores(stores, model.assembly.states, executor.synchronize),
+                           label="host cache")
         ctx.provide("executor@1", executor)

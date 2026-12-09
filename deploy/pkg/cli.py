@@ -8,13 +8,21 @@ import json
 import os
 import shlex
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from . import LOCKFILE_NAME, PACKAGE_FILE
 from .adapt import cli_prefix, create_adapt_scaffold, profile_cli_flags
-from .env import TargetProfile, check_compat, merge_profile, probe_environment
+from .env import (
+    KNOWN_RUNTIMES,
+    TargetProfile,
+    augment_profile_runtimes,
+    check_compat,
+    merge_profile,
+    probe_environment,
+    profile_matches_local_host,
+)
 from .manifest import PackageManifest, discover_variants, load_package, search_packages
 from .registry import (
     RegistryError,
@@ -77,7 +85,7 @@ def _add_profile_flags(parser: argparse.ArgumentParser, *, allow_reprobe: bool =
     parser.add_argument("--arch", default=None, help="Target GPU SM arch override, e.g. sm90, sm100, sm103")
     parser.add_argument("--cuda", default=None, help="Target CUDA version override, e.g. 12.8, 13.2")
     parser.add_argument("--with-runtime", action="append", default=[],
-                        help="Pretend runtime package is available (e.g. triton, flashinfer, tilelang, deep_gemm)")
+                        help="Pretend runtime package is available (e.g. triton, flashinfer, tilelang)")
     parser.add_argument("--without-runtime", action="append", default=[],
                         help="Exclude runtime package from target profile")
     parser.add_argument("--no-probe-runtimes", action="store_true",
@@ -113,6 +121,36 @@ def _effective_profile(args: argparse.Namespace, lock_prev: Lockfile | None = No
         with_runtimes=args.with_runtime,
         without_runtimes=args.without_runtime,
         detect_runtimes=not args.no_probe_runtimes,
+    )
+
+
+def _augment_profile_from_registry(
+    profile: TargetProfile,
+    reg: Mapping[str, tuple[PackageManifest, ...]],
+    args: argparse.Namespace,
+    lock_prev: Lockfile | None = None,
+) -> TargetProfile:
+    """Dynamically probe any ``compat.python_packages`` declared by discovered packages.
+
+    When inheriting an existing workspace lockfile without ``--reprobe``, still probes package-
+    declared non-baseline runtimes if the locked profile targets the local host (so ``pkg init``
+    followed by ``pkg install <pkg>`` detects package-specific runtimes without disturbing
+    cross-targeted profiles or explicit ``--without-runtime`` / ``--no-probe-runtimes`` flags).
+    """
+    if bool(getattr(args, "no_probe_runtimes", False)):
+        return profile
+    reprobe = bool(getattr(args, "reprobe", False))
+    without: list[str] = list(getattr(args, "without_runtime", ()))
+    if lock_prev is not None and not reprobe:
+        if not profile_matches_local_host(profile):
+            return profile
+        without.extend(KNOWN_RUNTIMES)
+    all_pkgs = (pkg for variants in reg.values() for pkg in variants)
+    return augment_profile_runtimes(
+        profile,
+        all_pkgs,
+        detect_runtimes=True,
+        without_runtimes=without,
     )
 
 
@@ -506,6 +544,7 @@ def cmd_list(args: argparse.Namespace, repo_root: Path) -> int:
         reg = _registry_variants(repo_root, args)
     except (RegistryError, ValueError) as exc:
         return _emit_error(str(exc), as_json=args.json)
+    profile = _augment_profile_from_registry(profile, reg, args)
     matches = search_packages(reg, "", category=args.category)
     return _print_search(matches, profile, as_json=args.json, has_any_registry=bool(args.registry or configured_registries() or (not args.no_builtin and (repo_root / "packages").is_dir())))
 
@@ -516,6 +555,7 @@ def cmd_search(args: argparse.Namespace, repo_root: Path) -> int:
         reg = _registry_variants(repo_root, args)
     except (RegistryError, ValueError) as exc:
         return _emit_error(str(exc), as_json=args.json)
+    profile = _augment_profile_from_registry(profile, reg, args)
     matches = search_packages(reg, args.query, category=args.category)
     return _print_search(matches, profile, as_json=args.json, has_any_registry=bool(args.registry or configured_registries() or (not args.no_builtin and (repo_root / "packages").is_dir())))
 
@@ -592,6 +632,7 @@ def cmd_info(args: argparse.Namespace, repo_root: Path) -> int:
         reg = _registry_variants(repo_root, args, direct_pkgs=direct_pkgs)
     except (RegistryError, ValueError) as exc:
         return _emit_error(str(exc), as_json=args.json)
+    profile = _augment_profile_from_registry(profile, reg, args)
     variants = reg.get(req_name)
     if not variants:
         suggestions = difflib.get_close_matches(req_name.lower(), [k.lower() for k in reg], n=3, cutoff=0.5)
@@ -774,7 +815,7 @@ def _near_match_hint(
     if profile.device == "cpu" and "cpu" not in pkg.compat.devices and "cuda" in pkg.compat.devices:
         return (
             f"'{pkg.name}' requires a CUDA GPU (devices={list(pkg.compat.devices)}); "
-            "use `--device cuda --arch <sm>` on a GPU host, or rely on `kernels-reference` on CPU"
+            "use `--device cuda --arch <sm>` on a GPU host, or install a CPU-compatible reference kernel package"
         )
     return f"port nearest package with: {adapt_cmd}"
 
@@ -864,6 +905,7 @@ def cmd_resolve(args: argparse.Namespace, repo_root: Path) -> int:
         )
     except (RegistryError, WorkspaceError, ValueError) as exc:
         return _emit_error(str(exc), as_json=args.json)
+    profile = _augment_profile_from_registry(profile, reg, args, lock_prev)
     raw_existing: tuple[str, ...] = lock_prev.requested if lock_prev is not None else ()
     existing = tuple(s for s in raw_existing if parse_requirement(s)[0] not in req_pkg_names)
     allow_multi = bool(args.allow_multiple_models) or bool(lock_prev and lock_prev.allow_multiple_models)
@@ -974,6 +1016,7 @@ def _cmd_install_locked(args: argparse.Namespace, repo_root: Path) -> int:
         )
     except (RegistryError, ValueError) as exc:
         return _emit_error(str(exc), as_json=args.json)
+    profile = _augment_profile_from_registry(profile, reg, args, lock_prev)
     raw_existing = lock_prev.requested if lock_prev is not None else ()
     existing = tuple(s for s in raw_existing if parse_requirement(s)[0] not in req_pkg_names)
     allow_multi = bool(args.allow_multiple_models) or bool(lock_prev and lock_prev.allow_multiple_models)
@@ -1170,6 +1213,7 @@ def _cmd_remove_locked(args: argparse.Namespace, repo_root: Path) -> int:
         reg = _registry_variants(repo_root, args, workspace=args.workspace)
     except (RegistryError, ValueError) as exc:
         return _emit_error(str(exc), as_json=args.json)
+    profile = _augment_profile_from_registry(profile, reg, args, lock_prev)
 
     allow_multi = bool(lock_prev.allow_multiple_models)
     if remaining_req:
@@ -1416,6 +1460,7 @@ def cmd_adapt(args: argparse.Namespace, repo_root: Path) -> int:
         reg = _registry_variants(repo_root, args, workspace=args.workspace, direct_pkgs=direct_pkgs)
     except (RegistryError, WorkspaceError, ValueError) as exc:
         return _emit_error(str(exc), as_json=args.json)
+    profile = _augment_profile_from_registry(profile, reg, args, lock_prev)
     variants = reg.get(req_name)
     if not variants:
         return _emit_error(f"unknown package {args.package!r}", as_json=args.json)

@@ -56,9 +56,8 @@ description: Working in the RSInfer repository - where each component, unit, tes
 
 | 路径 | 内容 |
 |---|---|
-| `engine/core/sched/` | 调度器 `core.sched`（`proc.loop@1`）：两个决策点、在途步队列（深度 1，开 `sched.overlap` 为 2）、多 rank、调度域（`sched.domains`：各 rank 跑各自的请求、一起走，DS 1017 的 DP 加 EP）、出错不冻结（`loop.py`）；变更前排空（`drain.py`，`doc/specs/empty-apply.md`）。策略实现（`policy.order@1`、`policy.compose@1`）由独立策略包（如 `policy-fcfs`、`policy-prefill-first`）提供，接口在 `core/contracts/policy.py` |
-| `engine/core/state/alloc/` | 联合账本 `core.state.alloc`（`ledger@1`，接口在 `core/contracts/ledger.py`）：默认是 `radix.py` 的前缀缓存（照 SGLang 的 radix cache 加 mamba `extra_buffer`，`doc/specs/prefix-cache.md`），`alloc.radix_cache = false` 时是 `pool.py` 不带缓存的账本；安装 `hicache` 包并设 `hicache.capacity_bytes > 0` 时外面再包一层 `hierarchy.py` 的 `HierarchicalLedger`（L1 下面的 worker 主机内存 L2 和 Mooncake Store L3，`cache_client.py` 经数据通道和各 worker 的 `state.host_cache` 通信，`doc/specs/2026-11-27-hicache.md`） |
-| `engine/core/state/events/` | 状态事件辅助库 |
+| `engine/core/sched/` | 调度器 `core.sched`（`proc.loop@1`）：两个决策点、在途步队列（深度 1，开 `sched.overlap` 为 2）、多 rank、调度域（`sched.domains`：各 rank 跑各自的请求、联合推进步循环）、出错不冻结（`loop.py`）；变更前排空（`drain.py`，`doc/specs/empty-apply.md`）。策略实现（`policy.order@1`、`policy.compose@1`）由独立策略包（如 `policy-fcfs`、`policy-prefill-first`）提供，接口在 `core/contracts/policy.py` |
+| `engine/core/state/alloc/` | 联合账本 `core.state.alloc`（`ledger@1`，接口在 `core/contracts/ledger.py`）：默认是 `radix.py` 的前缀缓存，同时支持纯 paged KV 模型（无 slot kind）与通过 `StateDecl.{checkpoint_mode, checkpoint_align, slots_per_request}` 声明的任意 slot 状态（兼顾 0.1.0 的 `gdn.slots`/`swa.slots` 默认策略）；`alloc.radix_cache = false` 时为不带缓存的 `JointLedger`；支持可选 `ledger.tier@1`（`LedgerTierFactory`）或安装 `hicache` 包并设 `hicache.capacity_bytes > 0` 时启用 `hierarchy.py` 的 `HierarchicalLedger`（L2 主机内存与 L3 共享缓存） |
 
 文本前端与请求表：`engine/frontend/http/`、`tokenizer/`、`detok/` 是前端的三个单元（`frontend.http` 也是变更时引擎的门：变更期间新请求回 503，`api.py` 的 `Gate`），`frontend/interfaces.py`（它们之间的本地接口）和 `transport.py`（前端的两条记录流）是它们共用的库；`engine/sched/reqs/` 是调度宿主里的请求表状态单元 `sched.reqs`。来源、行为和运行方法见 `engine/frontend/README.md`。
 
@@ -67,13 +66,12 @@ worker 里的通用运行骨架单元（位于核心仓库 `engine/`，`stage2-c
 | 路径 | 内容 |
 |---|---|
 | `engine/core/kernels/` | kernel 目录 `core.kernels`（`kernels.catalog@1`）：登记 definition 和 solution，按 shape 和平台能力选，没有合适的就用参照实现；`select(capture=True)` 给从 graph 回放的步选可捕获的 solution |
-| `engine/kernels/page_assignment.py` | 供状态池与层后端共用的页分配辅助库（不是单元） |
-| `engine/core/state/weights/` | `core.state.weights`（`state.weights@1`）：参数存储、safetensors 读取、dummy 权重、`refit` |
-| `engine/core/state/holder/` | `core.state.holder`（`state.holder@1`）：按 SGLang 的分法定各状态池容量（`mem_fraction_static` 等），启动时定，阶段 2 不在线扩容 |
-| `engine/worker/batch/` | 持久 batch `worker.batch`（`HybridReqToTokenPool` 的表） |
-| `engine/worker/comm/` | `worker.comm`（`comm.group@1`）：worker 在通信组里的位置（`torch.distributed`，默认 gloo，多卡 EP 时建卡上 nccl 组）。`comm.size = 1`（默认）时什么都不建；改组大小需重启引擎 |
-| `engine/executors/pytorch/` | `executors.pytorch`（`executor@1`）：worker 唯一的 executor，SGLang `ModelRunner` 流程，在 `torch_eager` 和 `cuda_graph` 上共用；`spec.py` 是投机解码一步（草稿、验证、接受、提交、草稿扩展，`doc/specs/mtp.md`），`spec.*` 配置键由本单元声明 |
-| `engine/core/plan/` | `core.plan`（`plan@1`）：eager（bucket 0）与 decode/verify/draft CUDA Graph 录制和依赖守卫（`graph.py`）。单元加载时录制，`plan.cuda_graph` 为 `auto` / `off` / `required`；依赖变更由 `core.deps` 触发重载。启动时打印 `core.plan: {json}`（`deploy/rsinfer.py serve` 会自动将其格式化为人类可读摘要输出到 stderr） |
+| `engine/core/state/weights/` | `core.state.weights`（`state.weights@1`）：参数存储、safetensors 读取（支持可选 `SelectiveWeightLoader` 过滤与切片）、dummy 权重、`refit` |
+| `engine/core/state/holder/` | `core.state.holder`（`state.holder@1`）：按设备内存预算统一规划各状态池容量（支持 `extra_item_bytes` 与 `fixed_items`），启动时定，阶段 2 不在线扩容 |
+| `engine/worker/batch/` | 持久 batch `worker.batch`（按 `req_to_token` 管理已注册的 paged 状态与各 `slots.<kind>` 映射，纯 PyTorch 向量化页写入） |
+| `engine/worker/comm/` | `worker.comm`（`comm.group@1`）：worker 在通信组里的位置（`torch.distributed`，默认 gloo，多卡并行时建卡上 nccl 组）。`comm.size = 1`（默认）时什么都不建；改组大小需重启引擎 |
+| `engine/executors/pytorch/` | `executors.pytorch`（`executor@1`）：worker 唯一的 executor，在 `torch_eager` 和 `cuda_graph` 上共用；`spec.py` 提供内置链式投机解码并支持模型通过 `model.spec_plugin`（`SpecPlugin`）挂载自定义投机算法；`state.host_cache@1` 同时支持 `StoreAttachment` 与 0.1.0 `HostCache.attach_stores` |
+| `engine/core/plan/` | `core.plan`（`plan@1`）：eager（bucket 0）与 decode/verify/draft/plugin CUDA Graph 录制和依赖守卫（`graph.py`），按 `CommitBackend`/`FetchBackend`/`SpecPlugin` 能力接口发现后端，不硬编码具体层服务名。单元加载时录制，`plan.cuda_graph` 为 `auto` / `off` / `required`；依赖变更由 `core.deps` 触发重载。启动时打印 `core.plan: {json}`（`deploy/rsinfer.py serve` 会自动将其格式化为人类可读摘要输出到 stderr） |
 | `engine/core/worker/` | worker 循环 `core.worker`（`proc.loop@1`）：读计划、交给 `executor@1`、按顺序回 `Sampled` / `Resync` / `StepFailure` |
 
 #### 模块化包提供的可插拔单元（安装进 `<workspace>/engine/`）
@@ -91,23 +89,12 @@ worker 里的通用运行骨架单元（位于核心仓库 `engine/`，`stage2-c
 
 从 SGLang（`e838360`）或 DeepInfer 搬运的包代码在各自包目录注明出处并保留上游许可证。每个单元目录下有一份 `unit.toml`，均不列进 `engine/framework.toml`。
 
-**两族模型**（2026-11-14）：`models.qwen38` 和 `models.ds1017` 都提供 `model@1`，一个 worker 只能装一族（默认单工作区装单模型；如需同工作区安装多模型，需传 `--allow-multiple-models`）。
-- `deploy/rsinfer.py` 按 `config.json` 从工作区已安装的模型包里发现配方（`<ws>/.rsinfer/packages/<pkg>/recipe.py`），在拓扑里把 worker 的单元列出来，去掉另一族独有的（配方的 `WORKER_ONLY`）；`control apply --source ./ws` / `check --source ./ws` 会按新工作区重算这份名单并随变更带上更新后的拓扑，新增或删除 worker 单元照常生效。绕过 `rsinfer.py` 直接用 `core.control.client` 或自己写拓扑时也要自己维护名单，否则两个模型单元都会被装进去。
-- `core.plan` 和 `executors.pytorch` 不再写死 Qwen 的状态种类和层：backend 和存储从模型拿（`model.backends`、`model.stores`）。
-- DS 的随机 checkpoint：`./deploy/bin/rsinfer checkpoint --workspace ./ws --config <含 config.json 的目录> --out <目录>`，格式和真 checkpoint 一样。
-
-**多个 worker**（2026-11-15，[doc/specs/v1-ds1017.md](../../../doc/specs/v1-ds1017.md) 阶段 3）：`rsinfer serve --gpus 0,1,2,3` 每张卡起一个 worker，`--ranks N` 在一张卡（或 CPU）上起 N 个（本地试多 rank 用）。
-- 每个 worker 是一个调度域（`sched.domains`），跑自己的请求。
-- 模型在不在各 worker 之间分，由配方定：DS 1017 把每层的路由专家和 Engram 表按 rank 的顺序分开（`comm.size`），每一步所有 rank 一起算；Qwen 不分，每个 worker 是完整的一份。
-- 一个变更里，同一个角色的进程是一起启动的（`core.change`）：通信组的 rank 在加载单元时要互相等。
-- **改 EP 的卡数（worker 个数、`comm.size`）要整引擎重启**（`stop` 再 `serve`），不在线扩缩（2026-11-16 约定）。协调者先等要重启的旧 rank 起来，再起新增的 rank，而通信组要所有 rank 一起加入，两边会互相等到 `comm.timeout_s`。只改 `comm.size` 不加进程时，已加入的进程在 `worker.comm` 重载时直接报错，变更撤回。
-- EPLB 搬过的专家在哪，记在权重存储里（`experts.placed`，2026-11-16）：重载模型或 `state.expert_placement`（改代码、改 `eplb.*` 而槽位数不变）都按它重建映射，只有权重重新装载（或 `refit`）才回到初始布局。关掉 EPLB 而槽位数不变时，kernel 仍按搬过的位置读，只是不再重排。
-- 用参照或 `tilelang` 后端时，分开的专家经 `torch.distributed` 交换，录不进 graph，`plan.cuda_graph = auto` 会退回 eager 并在 `core.plan` 那一行里写明是哪个 kernel。
-- 没有请求的 rank 每一步也要跑（`model.idle`）：别的 rank 的 token 可能选了它的专家。所以一个 rank 出错，其他 rank 会卡在那一层，直到 `comm.timeout_s`。
-- 后端 `deepinfer`（由 `kernels-deepinfer` 包提供，需在含 `deep_gemm`、`flash_mla`、`tile_kernels`、`deep_select` 的 SM100 Python 环境中运行）在多 rank 下用 DeepGEMM 的融合 kernel（`<ws>/engine/kernels/deepinfer/mega.py`），能录进 graph：要显式给 `--cuda-graph auto`（默认 off），桶默认到 8 行，更大的 batch 给 `--graph-buckets 1 2 4 8 16 32 64`。各 rank 同时录、同时回放；融合 MoE kernel 在 kernel 里等别的 rank，等 60 秒是设备断言。所以一个 rank 的一步出错（比如 OOM），其他 rank 的进程 60 秒后退出，之后的 `apply` 是 `change.recovery_required`，只能重启引擎（2026-11-16 碰到过，[doc/rsi/2026-11-16-ds1017-prefill-overhead.md](../../../doc/rsi/2026-11-16-ds1017-prefill-overhead.md)）。
-- `sched.token_budget = 32768`（DeepInfer benchmark 的 prefill 预算）配默认的 `--mem-fraction 0.85`，SM100 上显存贴着上限，跑了一百多分钟以后出过 OOM；`16384` 时每张卡至少空 11 GiB。对照 DeepInfer 的 benchmark 时还要 `deepinfer.force_random_gate = true`（它强制随机路由，文本没有意义，量完改回去）。
-- 模型层的三个钩子（都是可选的方法，没有就不调）：`model.idle()`（executor 收到空计划时）、`model.stepped()`（每个 forward 之后、graph 之外：EPLB 计数）、backend 的 `fetch(input_ids, positions)`（`core.plan` 在 `prepare` 之后、forward 或回放之前调：多 rank 时取 Engram 的行）。
-- 记录：[doc/rsi/2026-11-15-ds1017-several-gpus.md](../../../doc/rsi/2026-11-15-ds1017-several-gpus.md)；没做完的在 specs 的 10.8 节。
+**多模型包与多 worker 机制**：不同模型包各自提供 `model@1`（单工作区默认安装单模型；如需共存多个模型包，需传 `--allow-multiple-models`）。
+- `deploy/rsinfer.py` 按 `config.json` 从工作区已安装的模型包里发现配方（`<ws>/.rsinfer/packages/<pkg>/recipe.py`），在拓扑里按 `WORKER_ONLY` 筛选当前模型族所需的 worker 单元；`control apply --source ./ws` / `check --source ./ws` 会按新工作区重算名单并更新拓扑。绕过 `rsinfer.py` 直接使用 `core.control.client` 时需自行维护拓扑中的单元名单。
+- `core.plan`、`executors.pytorch`、`core.state.alloc` 和 `worker.batch` 均通过 `engine/core/contracts/` 的能力接口与 `model.assembly.states` / `model.backends` / `model.stores` 交互，不硬编码具体模型或层服务名。
+- `rsinfer serve --gpus 0,1,2,3` 每张卡起一个 worker（`--ranks N` 在单卡或 CPU 上起 N 个）：每个 worker 为一个调度域（`sched.domains`），是否跨 rank 分片权重或执行集体通信由模型配方与 `worker.comm`（`comm.size`）决定；修改 `comm.size` 需要重启引擎。
+- 模型可选扩展契约（定义在 `core/contracts/{model,plan,storage,ledger}.py`）：`IdleCaptureModel`（空步多 rank 参与 `idle()` / `prepare_idle()` / `capture_idle()`）、`StepCallbackModel`（`stepped()`）、`FetchBackend`（`fetch()`）、`CommitBackend`（`commit()`）、`SpecPlugin`（`model.spec_plugin`）、`SelectiveWeightLoader`、`StoreAttachment` 与 `LedgerTierFactory`。
+- 各模型包的专属运行参数与调优说明（如特定后端、显存预算与 benchmark 选项）详见各自包目录下的 `DESIGN.md` / `recipe.py` 或历史开发笔记（如 `doc/rsi/`、`doc/specs/`）。
 
 ### `tests/`
 
@@ -127,9 +114,10 @@ worker 里的通用运行骨架单元（位于核心仓库 `engine/`，`stage2-c
   - `units/hicache/`：调度器侧的分层前缀缓存核心测试：`test_flags.py`（`--hicache-*` 参数）、`test_hashes.py`、`test_hierarchy.py`（`HierarchicalLedger`，配 `support.py` 脚本化 worker）。worker 侧 `state.host_cache` 测试随 `hicache` 包托管。
   - `units/pkg/`：模块化包管理器测试：`test_pkg_manager.py`（解析、安装、校验、适配、CLI）、`test_pkg_registry.py`（HTTP 仓库 publish/yank/认证）、`test_pkg_static_registry.py`（静态索引生成、合并、离线缓存）、`test_pkg_hardening.py`（安全守卫、升级/回滚、`export`/`sync`、`pkg verify` 流式进度与 `serve` 可读启动日志）。
   - `units/support/`：`engine_tree.py`（裸核心树辅助）、`tokenizer.py`（测试用真 HF tokenizer）。
+  - `units/test_engine_boundary.py`：裸核心边界回归守护测试（禁止 `engine/` 残留具体模型名、反向包导入或 GPU DSL 依赖，并验证 `CommitBackend`、`SpecPlugin`、`StateHolder` 与动态 runtime 探测契约）。
   - 各模型/算子/状态/特性包（如 `qwen38`、`ds1017`、`hicache`、`kernels-*`）的专项单元测试与 GPU 测试随各自包托管在包目录 `tests/` 下，通过 `./deploy/bin/rsinfer pkg verify -w ./ws --pytest` 隔离执行。
 - `tests/ci/`：CI 自己的工具（`.github/scripts/`）的测试，比如判断一个 PR 有没有碰到框架本体。它既不是框架本体，也不是单元或整个引擎，所以单独一个目录。
-- `tests/scenarios/`：整个引擎（框架本体 + 单元）的测试：modules.html 的 9 个场景（`test_scenarios.py`）、控制面 `serve`（`test_serve.py`）、覆盖检查（`test_coverage.py`）与 `deploy.py`（`deploy/rsinfer.py serve` 启停辅助）。
+- `tests/scenarios/`：整个引擎（框架本体 + 单元）的测试：modules.html 的 9 个场景（`test_scenarios.py`）、控制面 `serve`（`test_serve.py`）与覆盖检查（`test_coverage.py`）。
   - `test_no_temporary_checks.py`：`engine/` 里不能留下标着 `# PROBE` 的临时检查（「在引擎里做检查」）。
   - `units/scn/`：场景测试用的单元（测试夹具，写法和真单元一样，但只做场景需要的那一步）；`harness.py` 把它们和本仓库的 `engine/` 一起拷进工作区，但不拷 `engine/` 里控制面以外的单元（前端、请求表等）。
 - 测试辅助模块（不以 `test_` 开头，pytest 不收集）：

@@ -17,9 +17,10 @@ from core.contracts.state import StateDecl
 from core.sched.drain import Drain
 from core.state.alloc.cache_client import CacheClient
 from core.state.alloc.hierarchy import HierarchicalLedger
-from core.state.alloc.radix import GDN, KV, RadixLedger
+from core.state.alloc.radix import RadixLedger
 from tests.units.hicache.support import Pipe
 
+KV, GDN = "kv.paged", "gdn.slots"
 PAGE = 16
 DECLS = [StateDecl(KV, 0, {"k": ((PAGE, 1, 8), "bf16")}, "request", tokens_per_item=PAGE),
          StateDecl(GDN, 1, {"s": ((8, 8), "f32")}, "slot")]
@@ -308,3 +309,45 @@ def test_a_change_waits_for_the_copies_in_flight() -> None:
     assert not drain.drained()
     loop.cache_pending = lambda: False
     assert drain.drained()
+
+
+def test_pure_paged_kv_hierarchical_backup_and_restore() -> None:
+    workers = Workers()
+    kv_only = [StateDecl("kv.custom", 0, {"k": ((PAGE, 1, 8), "bf16")}, "request", tokens_per_item=PAGE)]
+    radix = RadixLedger(kv_only)
+    radix.set_capacity({"kv.custom": 64})
+    client = CacheClient([0], workers.commands, workers.replies, timeout_s=1e9)
+    led = HierarchicalLedger(radix, client, namespace="ns", min_restore_tokens=16, clock=Clock())
+    workers.answer()
+    led.poll()
+
+    prompt = list(range(1000, 1081))  # 81 tokens -> 5 whole pages (80 tokens) cached, leaving 1 replay token
+    # Concurrent requests committing the same pure-KV prefix must emit only one backup RPC.
+    assert led.admit(1, prompt, len(prompt) + 10, 1) is not None
+    assert led.admit(10, prompt, len(prompt) + 10, 1) is not None
+    assert led.reserve(1, len(prompt), 1) is not None
+    assert led.reserve(10, len(prompt), 1) is not None
+    led.retire(1)
+    led.commit(1, prompt)
+    led.commit(10, prompt)
+    (backup,) = workers.pending(0)
+    assert backup.operation == "backup" and set(backup.items) == {"kv.custom"} and len(backup.items["kv.custom"]) == 5
+    workers.answer()
+    led.poll()
+    end(led, 1, prompt, 2)
+    end(led, 10, prompt, 2)
+    led.flush()
+    workers.answer()
+    led.poll()
+    assert led.match(2, prompt) == 0
+
+    assert led.defer(2, prompt)
+    (restore,) = workers.pending(0)
+    assert restore.operation == "restore" and set(restore.items) == {"kv.custom"} and len(restore.items["kv.custom"]) == 5
+    workers.answer()
+    led.poll()
+    assert not led.defer(2, prompt) and led.match(2, prompt) == 80
+    got = led.admit(2, prompt, 96, 3)
+    assert got is not None and got.prefix == 80
+    led.release(2, 3, prompt)
+    assert led.check() == []

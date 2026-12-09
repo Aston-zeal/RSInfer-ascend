@@ -178,8 +178,8 @@ class WeightStore:
             loaders = self.loaders.items()
             if len(loaders) != 1:
                 raise RuntimeError(f"weights need exactly one registered loader, got {len(loaders)}")
-            # A loader that is a model's method may say which checkpoint tensors it reads (``wants_weight``),
-            # and which rows of one (``weight_rows``).
+            # Optional SelectiveWeightLoader hooks on the loader owner (``wants_weight`` / ``weight_rows``)
+            # allow models to filter checkpoint tensors or slice sharded tables before reading.
             owner = getattr(loaders[0], "__self__", None)
             wants, rows = getattr(owner, "wants_weight", None), getattr(owner, "weight_rows", None)
             loaded = loaders[0](safetensors_weights_iterator(safetensors_files(path), wants, rows), self.tensors)
