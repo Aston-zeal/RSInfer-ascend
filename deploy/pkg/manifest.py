@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import sys
 import tomllib
@@ -16,6 +17,78 @@ from .versioning import parse_version, version_sort_key
 
 CATEGORIES = frozenset({"model", "state", "layer", "kernel", "policy", "feature"})
 _VALID_PKG_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_VALID_SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
+RESERVED_CORE_PREFIXES = ("core/", "unit/")
+RESERVED_CORE_FILES = frozenset({"framework.toml"})
+
+
+def validate_package_name(name: str) -> str:
+    """Validate package name to prevent path traversal or invalid filesystem segments."""
+    cleaned = name.strip()
+    if not cleaned or not _VALID_PKG_NAME.match(cleaned) or ".." in cleaned:
+        raise ValueError(
+            f"invalid package name {name!r}; must match {_VALID_PKG_NAME.pattern} without '..'"
+        )
+    return cleaned
+
+
+def validate_sha256(sha256: str, *, allow_empty: bool = False) -> str:
+    """Validate a 64-character hexadecimal SHA-256 digest."""
+    cleaned = sha256.strip().lower()
+    if not cleaned:
+        if allow_empty:
+            return ""
+        raise ValueError("missing required SHA-256 digest")
+    if not _VALID_SHA256.match(cleaned):
+        raise ValueError(f"invalid SHA-256 digest {sha256!r}: expected 64 hex characters")
+    return cleaned
+
+
+def ensure_no_symlinks_under(
+    root: Path,
+    *,
+    label: str,
+    skip_dirs: frozenset[str] = frozenset({"__pycache__", ".git", ".pytest_cache"}),
+) -> None:
+    """Reject any file or directory symlinks anywhere under ``root`` (prevents exfiltration & dangling links)."""
+    root_resolved = root.resolve()
+    for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in skip_dirs or d.startswith("."):
+                continue
+            dpath = Path(dirpath) / d
+            if dpath.is_symlink():
+                rel = dpath.relative_to(root_resolved).as_posix()
+                raise ValueError(f"package {label!r} contains forbidden symlink directory {rel!r}")
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            if fname.startswith("._") or fname == ".DS_Store":
+                continue
+            fpath = Path(dirpath) / fname
+            if fpath.is_symlink():
+                rel = fpath.relative_to(root_resolved).as_posix()
+                raise ValueError(f"package {label!r} contains forbidden symlink file {rel!r}")
+
+
+def validate_package_tree(pkg_root: Path, units_root: str, *, pkg_name: str) -> None:
+    """Ensure a package directory has no symlinks and does not write into reserved core engine paths."""
+    ensure_no_symlinks_under(pkg_root, label=pkg_name)
+    units_dir = (pkg_root / units_root).resolve()
+    if not units_dir.is_dir():
+        return
+    for dirpath, dirnames, filenames in os.walk(units_dir, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d != "__pycache__" and not d.startswith("."))
+        rel_dir = Path(dirpath).relative_to(units_dir)
+        for fname in sorted(filenames):
+            if fname == ".DS_Store" or fname.startswith("._") or fname.endswith(".pyc"):
+                continue
+            rel_posix = (rel_dir / fname).as_posix()
+            if rel_posix in RESERVED_CORE_FILES or rel_posix.startswith(RESERVED_CORE_PREFIXES):
+                raise ValueError(
+                    f"package {pkg_name!r} is forbidden from writing into reserved core path engine/{rel_posix}"
+                )
 
 
 @dataclass(frozen=True)
@@ -152,11 +225,18 @@ class PackageManifest:
             return self._cached_digest
         h = hashlib.sha256()
         files: list[Path] = [self.root / PACKAGE_FILE]
-        if self.recipe_path and self.recipe_path.is_file():
+        if self.recipe_path and (self.recipe_path.is_symlink() or self.recipe_path.is_file()):
+            if self.recipe_path.is_symlink():
+                raise ValueError(f"package {self.name!r} contains forbidden symlink recipe {self.entry.recipe!r}")
             files.append(self.recipe_path)
         if self.units_dir.is_dir():
             for p in sorted(self.units_dir.rglob("*")):
-                if p.is_file() and "__pycache__" not in p.parts and not p.name.startswith("._"):
+                if "__pycache__" in p.parts or p.name.startswith("._"):
+                    continue
+                if p.is_symlink():
+                    rel = p.relative_to(self.root).as_posix()
+                    raise ValueError(f"package {self.name!r} contains forbidden symlink {rel!r}")
+                if p.is_file():
                     files.append(p)
         for f in files:
             rel = f.relative_to(self.root).as_posix()

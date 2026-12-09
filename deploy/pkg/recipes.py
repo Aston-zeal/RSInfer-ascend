@@ -25,7 +25,7 @@ class RecipeEntry:
 
 
 def _load_module_from_path(package_name: str, recipe_path: Path) -> types.ModuleType:
-    mod_name = f"rsinfer_pkg_recipe_{package_name.replace('-', '_')}"
+    mod_name = f"rsinfer_pkg_recipe_{package_name.replace('-', '_').replace('.', '_')}"
     spec = importlib.util.spec_from_file_location(mod_name, str(recipe_path))
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load recipe module from {recipe_path}")

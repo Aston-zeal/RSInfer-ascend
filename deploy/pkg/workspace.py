@@ -36,7 +36,17 @@ from typing import Any, Literal
 
 from . import LOCKFILE_NAME, PACKAGE_FILE, RSINFER_CORE_VERSION
 from .env import TargetProfile
-from .manifest import PackageManifest, discover_packages, load_package
+from .manifest import (
+    RESERVED_CORE_FILES,
+    RESERVED_CORE_PREFIXES,
+    PackageManifest,
+    discover_packages,
+    ensure_no_symlinks_under,
+    load_package,
+    validate_package_name,
+    validate_sha256,
+)
+from .versioning import parse_version
 
 MaterializeMode = Literal["symlink", "copy"]
 _SKIP_NAMES = frozenset({"__pycache__", ".DS_Store"})
@@ -44,8 +54,8 @@ _META_DIR = ".rsinfer"
 _MANAGED_FILE = "managed-files.json"
 _PACKAGES_SUBDIR = "packages"
 _LOCK_FILENAME = ".rsinfer.lock"
-_RESERVED_CORE_PREFIXES = ("core/", "unit/")
-_RESERVED_CORE_FILES = frozenset({"framework.toml"})
+_RESERVED_CORE_PREFIXES = RESERVED_CORE_PREFIXES
+_RESERVED_CORE_FILES = RESERVED_CORE_FILES
 
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[Path, threading.RLock] = {}
@@ -223,9 +233,19 @@ def _overlay_tree(
     managed: dict[str, dict[str, str]],
 ) -> None:
     """Overlay files from ``src_root`` into ``dst_root`` using real dirs and file symlinks/copies."""
-    for dirpath, dirnames, filenames in os.walk(src_root):
-        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_NAMES and not d.startswith("."))
-        rel_dir = Path(dirpath).relative_to(src_root)
+    src_resolved = src_root.resolve()
+    for dirpath, dirnames, filenames in os.walk(src_resolved, followlinks=False):
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in _SKIP_NAMES or d.startswith("."):
+                continue
+            dpath = Path(dirpath) / d
+            if owner_label != "rsinfer-core" and dpath.is_symlink():
+                rel_d = dpath.relative_to(src_resolved).as_posix()
+                raise WorkspaceError(f"package {owner_label!r} contains forbidden symlink directory {rel_d!r}")
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        rel_dir = Path(dirpath).relative_to(src_resolved)
         target_dir = dst_root / rel_dir
         target_dir.mkdir(parents=True, exist_ok=True)
         for fname in sorted(filenames):
@@ -233,12 +253,15 @@ def _overlay_tree(
                 continue
             src_file = Path(dirpath) / fname
             rel_posix = (rel_dir / fname).as_posix()
-            if owner_label != "rsinfer-core" and (
-                rel_posix in _RESERVED_CORE_FILES or rel_posix.startswith(_RESERVED_CORE_PREFIXES)
-            ):
-                raise WorkspaceError(
-                    f"package {owner_label!r} is forbidden from writing into reserved core path engine/{rel_posix}"
-                )
+            if owner_label != "rsinfer-core":
+                if src_file.is_symlink():
+                    raise WorkspaceError(f"package {owner_label!r} contains forbidden symlink file {rel_posix!r}")
+                if not src_file.resolve().is_relative_to(src_resolved):
+                    raise WorkspaceError(f"package {owner_label!r} file {rel_posix!r} escapes package units root")
+                if rel_posix in _RESERVED_CORE_FILES or rel_posix.startswith(_RESERVED_CORE_PREFIXES):
+                    raise WorkspaceError(
+                        f"package {owner_label!r} is forbidden from writing into reserved core path engine/{rel_posix}"
+                    )
             if rel_posix in file_owners:
                 raise WorkspaceError(
                     f"file collision at engine/{rel_posix}: provided by both "
@@ -272,11 +295,17 @@ def _read_managed_files(ws: Path) -> dict[str, dict[str, str]]:
     path = ws / _META_DIR / _MANAGED_FILE
     if not path.is_file():
         return {}
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    if isinstance(raw, dict):
-        return {str(k): {"owner": str(v.get("owner", "")), "sha256": str(v.get("sha256", ""))}
-                for k, v in raw.items() if isinstance(v, dict)}
-    return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        raise WorkspaceError(f"{path}: corrupt managed-files metadata: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise WorkspaceError(f"{path}: corrupt managed-files metadata (expected JSON object)")
+    return {
+        str(k): {"owner": str(v.get("owner", "")), "sha256": str(v.get("sha256", ""))}
+        for k, v in raw.items()
+        if isinstance(v, dict)
+    }
 
 
 def _scan_existing_engine(engine_dir: Path) -> dict[str, Path]:
@@ -356,7 +385,12 @@ def _preserve_local_changes(
     live_engine = source_ws / "engine"
     if not live_engine.is_dir():
         return [], []
-    prev_managed = _read_managed_files(source_ws)
+    try:
+        prev_managed = _read_managed_files(source_ws)
+    except WorkspaceError:
+        if not force_overwrite:
+            raise
+        return [], []
     if not prev_managed:
         reconstructed = _reconstruct_legacy_baseline(source_ws, repo, live_engine)
         if reconstructed is None:
@@ -455,6 +489,10 @@ def _copy_package_bundle(pkg: PackageManifest, dst_dir: Path, *, packages_root: 
         raise WorkspaceError(
             f"refusing to copy package {pkg.name!r} outside {resolved_root}: {resolved_dst}"
         )
+    try:
+        ensure_no_symlinks_under(pkg.root, label=pkg.name)
+    except ValueError as exc:
+        raise WorkspaceError(str(exc)) from exc
     if resolved_dst.exists():
         shutil.rmtree(resolved_dst)
     shutil.copytree(
@@ -597,22 +635,39 @@ def read_lockfile_path(lock_path: Path) -> Lockfile:
             raise WorkspaceError(f"{lp}: packages[{idx}] must be a table")
         if "name" not in entry or "version" not in entry:
             raise WorkspaceError(f"{lp}: packages[{idx}] missing required 'name' or 'version' field")
+        try:
+            pkg_name = validate_package_name(str(entry["name"]))
+            pkg_ver = str(entry["version"]).strip()
+            parse_version(pkg_ver)
+            pkg_sha = validate_sha256(str(entry.get("sha256", "")), allow_empty=True)
+        except ValueError as exc:
+            raise WorkspaceError(f"{lp}: packages[{idx}]: {exc}") from exc
+        src_type = str(entry.get("source_type", "local")).strip() or "local"
+        art_url = str(entry.get("artifact_url", "")).strip()
+        if src_type == "registry" and art_url and not art_url.lower().startswith(("http://", "https://")):
+            raise WorkspaceError(f"{lp}: packages[{idx}]: disallowed artifact_url scheme {art_url!r}")
+        pkg_root = _resolve_lock_path(ws, str(entry.get("root", ".")))
         recipe_raw = str(entry.get("recipe", "")).strip()
+        recipe_resolved = _resolve_lock_path(ws, recipe_raw) if recipe_raw else None
+        if recipe_resolved is not None and not recipe_resolved.is_relative_to(pkg_root):
+            raise WorkspaceError(
+                f"{lp}: packages[{idx}]: recipe {recipe_raw!r} resolves outside package root {pkg_root}"
+            )
         src_raw = str(entry.get("source_root", "")).strip()
         pkgs.append(
             LockedPackage(
-                name=str(entry["name"]),
-                version=str(entry["version"]),
+                name=pkg_name,
+                version=pkg_ver,
                 category=str(entry.get("category", "")),
-                root=_resolve_lock_path(ws, str(entry.get("root", "."))),
-                recipe=_resolve_lock_path(ws, recipe_raw) if recipe_raw else None,
+                root=pkg_root,
+                recipe=recipe_resolved,
                 units=tuple(str(u) for u in entry.get("units", ())),
                 digest=str(entry.get("digest", "")),
                 source_root=Path(src_raw) if src_raw else None,
-                source_type=str(entry.get("source_type", "local")),
+                source_type=src_type,
                 registry_url=str(entry.get("registry_url", "")),
-                artifact_url=str(entry.get("artifact_url", "")),
-                sha256=str(entry.get("sha256", "")),
+                artifact_url=art_url,
+                sha256=pkg_sha,
                 provenance_commit=str(entry.get("provenance_commit", "")),
             )
         )
@@ -1005,6 +1060,12 @@ def export_package_from_workspace(
     """Export an installed package (merging live RSI edits from ``<ws>/engine/``) into a publishable directory."""
     from .registry import _rewrite_package_version_toml
 
+    if version_override.strip():
+        try:
+            parse_version(version_override.strip())
+        except ValueError as exc:
+            raise WorkspaceError(str(exc)) from exc
+
     ws = workspace.resolve()
     status = workspace_status(ws)
     lp = next((p for p in status.lock.packages if p.name == package_name), None)
@@ -1015,6 +1076,10 @@ def export_package_from_workspace(
     src_root = lp.root if (lp.root / PACKAGE_FILE).is_file() else lp.source_root
     if src_root is None or not (src_root / PACKAGE_FILE).is_file():
         raise WorkspaceError(f"cannot locate base package metadata for {package_name!r} (expected at {lp.root})")
+    try:
+        ensure_no_symlinks_under(src_root, label=package_name)
+    except ValueError as exc:
+        raise WorkspaceError(str(exc)) from exc
     base_pkg = load_package(src_root)
 
     dst = out_dir.resolve()
@@ -1025,63 +1090,87 @@ def export_package_from_workspace(
             raise WorkspaceError(f"export directory {dst} already exists; pass --force to overwrite")
         shutil.rmtree(dst)
 
-    shutil.copytree(
-        src_root,
-        dst,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store", "._*"),
-    )
-    _ensure_owner_writable(dst)
-    for dirpath, dirnames, filenames in os.walk(dst):
-        for d in dirnames:
-            _ensure_owner_writable(Path(dirpath) / d)
-        for f in filenames:
-            _ensure_owner_writable(Path(dirpath) / f)
+    allowed_roots = [ws, src_root.resolve(), lp.root.resolve()]
+    if lp.source_root is not None:
+        allowed_roots.append(lp.source_root.resolve())
 
-    # Overlay live files owned by package_name from <ws>/engine/ into dst/<units_root>/.
-    managed = _read_managed_files(ws)
-    live_engine = ws / "engine"
-    units_dst = dst / base_pkg.entry.units_root
-    owned_rels = sorted(rel for rel, info in managed.items() if info.get("owner") == package_name)
-    owned_dirs = {Path(rel).parent.as_posix() for rel in owned_rels if Path(rel).parent.as_posix() != "."}
-
-    if units_dst.exists():
-        shutil.rmtree(units_dst)
-    units_dst.mkdir(parents=True, exist_ok=True)
-
-    exported_count = 0
-    for rel in owned_rels:
-        live_file = live_engine / rel
-        if not live_file.is_file():
-            continue
-        target = units_dst / rel
+    def _safe_copy_live(live_file: Path, target: Path) -> None:
+        if live_file.is_symlink():
+            resolved = live_file.resolve()
+            if not any(resolved.is_relative_to(ar) for ar in allowed_roots):
+                raise WorkspaceError(f"refusing to export symlink {live_file} resolving outside workspace/package")
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(live_file, target)
         _ensure_owner_writable(target)
-        exported_count += 1
 
-    # Also capture untracked files added inside the package's existing unit directories (e.g. new helper modules).
-    added: list[str] = []
-    for rel in status.untracked_files:
-        rel_p = Path(rel)
-        if any(
-            rel == d or rel.startswith(d + "/")
-            for d in owned_dirs
-        ):
-            live_file = live_engine / rel_p
-            if live_file.is_file():
-                target = units_dst / rel_p
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(live_file, target)
-                _ensure_owner_writable(target)
-                added.append(rel)
-                exported_count += 1
+    try:
+        shutil.copytree(
+            src_root,
+            dst,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store", "._*"),
+        )
+        _ensure_owner_writable(dst)
+        for dirpath, dirnames, filenames in os.walk(dst):
+            for d in dirnames:
+                _ensure_owner_writable(Path(dirpath) / d)
+            for f in filenames:
+                _ensure_owner_writable(Path(dirpath) / f)
 
-    if version_override.strip():
-        manifest_file = dst / PACKAGE_FILE
-        patched = _rewrite_package_version_toml(manifest_file.read_text(encoding="utf-8"), version_override.strip())
-        manifest_file.write_text(patched, encoding="utf-8")
+        # Overlay live files owned by package_name from <ws>/engine/ into dst/<units_root>/.
+        managed = _read_managed_files(ws)
+        live_engine = ws / "engine"
+        units_dst = dst / base_pkg.entry.units_root
+        owned_rels = sorted(rel for rel, info in managed.items() if info.get("owner") == package_name)
 
-    exported_pkg = load_package(dst)
+        # Compute directories exclusively owned by this package (never shared namespace roots like
+        # `layers` or `kernels` where sibling packages also live).
+        other_dir_prefixes: set[str] = set()
+        for rel, info in managed.items():
+            if info.get("owner") == package_name:
+                continue
+            p = Path(rel).parent
+            while p.as_posix() not in ("", "."):
+                other_dir_prefixes.add(p.as_posix())
+                p = p.parent
+        exclusive_dirs = {
+            Path(rel).parent.as_posix()
+            for rel in owned_rels
+            if Path(rel).parent.as_posix() not in ("", ".") and Path(rel).parent.as_posix() not in other_dir_prefixes
+        }
+
+        if units_dst.exists():
+            shutil.rmtree(units_dst)
+        units_dst.mkdir(parents=True, exist_ok=True)
+
+        exported_count = 0
+        for rel in owned_rels:
+            live_file = live_engine / rel
+            if not live_file.is_file():
+                continue
+            _safe_copy_live(live_file, units_dst / rel)
+            exported_count += 1
+
+        # Capture untracked files added inside this package's exclusive unit directories.
+        added: list[str] = []
+        for rel in status.untracked_files:
+            rel_p = Path(rel)
+            if any(rel == d or rel.startswith(d + "/") for d in exclusive_dirs):
+                live_file = live_engine / rel_p
+                if live_file.is_file():
+                    _safe_copy_live(live_file, units_dst / rel_p)
+                    added.append(rel)
+                    exported_count += 1
+
+        if version_override.strip():
+            manifest_file = dst / PACKAGE_FILE
+            patched = _rewrite_package_version_toml(manifest_file.read_text(encoding="utf-8"), version_override.strip())
+            manifest_file.write_text(patched, encoding="utf-8")
+
+        exported_pkg = load_package(dst)
+    except BaseException:
+        shutil.rmtree(dst, ignore_errors=True)
+        raise
+
     return ExportSummary(
         package=exported_pkg,
         out_dir=dst,

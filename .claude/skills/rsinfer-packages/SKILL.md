@@ -91,7 +91,7 @@ When evolving a package on a live engine:
   ```
 - **Adapt a package to a new hardware/environment target:**
   ```sh
-  ./deploy/bin/rsinfer pkg adapt kernels-triton --target-arch sm90 --out ./adapted-triton
+  ./deploy/bin/rsinfer pkg adapt kernels-triton --device cuda --arch sm90 --out ./adapted-triton
   ```
 
 ## Registry Layering & Resolution Rules
@@ -141,7 +141,9 @@ Packages **cannot** overwrite framework core paths (`engine/core/`, `engine/unit
 ## Running a Mutable HTTP Registry Server
 
 ```sh
-./deploy/bin/rsinfer pkg serve-registry --host 0.0.0.0 --port 8900 --data-dir ./registry-data
+./deploy/bin/rsinfer pkg serve-registry --host 127.0.0.1 --port 8900 --data-dir ./registry-data
+# For non-loopback hosts, require Bearer auth on write endpoints:
+# ./deploy/bin/rsinfer pkg serve-registry --host 0.0.0.0 --port 8900 --data-dir ./registry-data --auth-token "$RSINFER_REGISTRY_TOKEN"
 ./deploy/bin/rsinfer pkg config set-publisher alice
 ./deploy/bin/rsinfer pkg publish ./my-package --registry http://127.0.0.1:8900 --version 0.2.0.dev1
 ./deploy/bin/rsinfer pkg yank my-package 0.2.0.dev1 --registry http://127.0.0.1:8900 --reason "superseded"
@@ -153,6 +155,7 @@ Packages **cannot** overwrite framework core paths (`engine/core/`, `engine/unit
 | Variable | Effect |
 |---|---|
 | `RSINFER_CONFIG` | Path to user config file (default `~/.config/rsinfer/config.toml`) |
-| `RSINFER_PKG_CACHE` | Directory for cached downloaded tarballs & extracted trees (default `~/.cache/rsinfer/pkg`) |
+| `RSINFER_PKG_CACHE` | Directory for cached registry indices and extracted packages (default `~/.cache/rsinfer`, storing `index/` and `pkg/` inside) |
 | `RSINFER_REGISTRY` | Extra registry URL or local path prepended ahead of configured registries |
+| `RSINFER_REGISTRY_TOKEN` | Optional Bearer token sent to authenticated HTTP registries on `publish` / `yank` (and enforced by `serve-registry`) |
 | `RSINFER_PYTHON` | Explicit Python 3.12+ interpreter used by `./deploy/bin/rsinfer` |

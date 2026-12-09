@@ -241,34 +241,29 @@ uv run python tests/framework/formal/run.py --bootstrap --replay
 
 ---
 
-## 基于 RSInfer 开发与演进：RSI 分支树
+## 基于 RSInfer 开发与演进：裸核心 + 模块化包生态
 
-`master` 的定位是一个干净的**通用底座加上两个端到端模型样例**（单卡混合架构 `Qwen3.8-27B` 与 4 卡 `DeepSeek-V4.1-Flash-1017`）。极致推理性能高度绑定具体的 `(模型、硬件、业务负载)` 组合，如果把所有模型的特化代码和 Agent 演化出的启发式都堆进同一个分支，`master` 很快会膨胀成难以维护的巨无霸。
-
-我们更希望围绕 `master` 长出一棵**分支树**：想接入新模型，或针对自己的硬件与流量做深度优化，直接从 `master` fork 并拉出独立分支，在自己的分支里跑 RSI 闭环即可，就像本仓库里已有的两个优化分支所演示的那样：
+`master` 保持精简，只保留**领域无关的微内核核心与通用运行底座**（控制面、调度器、前端、分配器、执行器与包管理器）。模型架构、硬件特化算子、状态池、层实现及可选功能以独立包托管（见 [open-agent-infra/rsinfer-packages](https://github.com/open-agent-infra/rsinfer-packages)），让具体的 `(模型、硬件、业务负载)` 组合能够独立演进而不污染核心引擎：
 
 ```text
-master  (通用微内核底座 + Qwen3.8 / DS-V4.1 参考样例 + 共享基础设施能力)
- ├── optimized-deepinfer     # 参考分支：集成 AKA 发现的 SM100 Prefill 算子（支持 --aka-profile / --aka-warmup）
- ├── exp/agentx-opt          # 参考分支：面向 AgentX 多轮高并发的词表并行 LM Head、多流重叠与占用率调度
- ├── your-fork / model-X     # 社区分支：接入你的新模型，并在目标硬件上持续 RSI
- └── your-fork / workload-Y  # 社区分支：针对特定线上流量演化调度策略与定制算子
+RSInfer 核心仓库（微内核 + 通用运行底座 + deploy/pkg 包管理器）
+ ├── open-agent-infra/rsinfer-packages   # 官方公开包仓库（qwen38、ds1017、hicache、SM100/CUDA/Triton 算子）
+ ├── your-registry / model-X             # 社区或团队包：面向目标 GPU 接入 Model X 与特化算子
+ └── your-workspace / RSI 改动           # 热改 `control apply --source ./ws` -> `pkg export` -> `pkg publish`
 ```
 
-### 分支演进与 `master` 主干的分工
+### 包生态与 `master` 主干的分工
 
 | 改动类型 | 建议去向 | 典型内容 |
 |---|---|---|
-| **新模型接入与场景特化 RSI** | **留在各自的 Fork / 分支** | 接入新模型架构或定制权重变体；面向特定硬件 SKU 的 Triton/TileLang/CUDA/AKA 算子特化；针对特定流量的调度、批处理与重叠策略 |
-| **通用基础设施与重大系统能力** | **持续合入 `master` 主干** | **Prefill/Decode（PD）分离**、**多机多卡并行（`DP16+EP16`）**、**弹性 EP 扩缩容与组内容错**等重型基础能力（避免社区重复造轮子），以及框架本体修复、形式化验证与通用单元抽象 |
+| **模型接入、算子与负载特化 RSI** | **模块化包（`rsinfer pkg`）** | 新模型架构、硬件特化 Triton/TileLang/CUDA/DeepInfer/AKA 算子、可选功能（如 `hicache`）、针对特定流量的调度策略 |
+| **共享核心运行底座** | **核心 `RSInfer`（`master`）** | 微内核框架本体（`engine/framework.toml`）、TLA+ 形式化验证、通用单元契约、通用调度/执行器/前端、包管理器（`deploy/pkg/`） |
 
-后续 PD 分离、多机等基础能力合入 `master` 后，各个社区分支只需按需 rebase 主干即可直接复用，同时保持各自的模型与负载特化不受干扰。
+### 三步开启你的 RSI 闭环
 
-### 三步开启你的 RSI 分支
-
-1. **从 `master` fork 并新建分支**：参考 `engine/models/` 与 `deploy/models/` 中 `Qwen3.8-27B` / `DS-V4.1` 的单元组织方式，接入目标模型或定位待优化单元。
-2. **在运行中的引擎上闭环迭代**：拉起常驻引擎后，按 [.claude/skills/rsinfer/SKILL.md](.claude/skills/rsinfer/SKILL.md)（算子搜索可结合 [AKA 使用指南](.claude/skills/optimize-kernels-with-aka/SKILL.md)）让 Coding Agent 或工程师以 `control apply --source .` 秒级热改验证，并在干净冷启动下复测确认收益。
-3. **独立维护你的演化路径，通用能力回馈主干**：各自维护并分享特定模型或负载的 RSI 分支；通用底座改进欢迎提交 PR 合入 `master`，惠及整棵分支树。
+1. **装配可写工作区**：配置包仓库并以 `--mode copy` 安装基础栈：`./deploy/bin/rsinfer pkg install qwen38 -w ./ws --mode copy`。
+2. **在运行中的引擎上闭环迭代**：用 `--workspace ./ws` 拉起引擎，按 [.claude/skills/rsinfer/SKILL.md](.claude/skills/rsinfer/SKILL.md) 和 [.claude/skills/rsinfer-packages/SKILL.md](.claude/skills/rsinfer-packages/SKILL.md) 修改 `./ws/engine/` 内的单元，通过 `control apply --source ./ws` 秒级热更新验证。
+3. **打包并分享验证通过的成果**：用 `pkg status -w ./ws` 查看本地修改，`pkg export <pkg> -w ./ws -o ./out --version <ver>` 导出独立版本包，在新工作区 `pkg verify` 验通后，通过 `pkg publish` 或 `pkg build-static` 发布。
 
 ---
 

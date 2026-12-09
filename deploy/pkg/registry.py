@@ -34,8 +34,30 @@ from .manifest import (
     RequiresSpec,
     VerifySpec,
     load_package,
+    validate_package_name,
+    validate_package_tree,
+    validate_sha256,
 )
 from .versioning import parse_version
+
+_MAX_INDEX_BYTES = 32 * 1024 * 1024        # 32 MiB max remote index.json
+_MAX_ARTIFACT_BYTES = 256 * 1024 * 1024    # 256 MiB max compressed tarball
+_MAX_TAR_MEMBERS = 10_000
+_MAX_UNCOMPRESSED_BYTES = 512 * 1024 * 1024  # 512 MiB max uncompressed extraction
+
+
+def _read_bounded_http(resp: Any, max_bytes: int, label: str) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = resp.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise RegistryError(f"{label} exceeds {max_bytes // (1024 * 1024)} MiB size limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 _SKIP_DIRS = frozenset({"__pycache__", ".git", ".pytest_cache", ".mypy_cache"})
 _SKIP_SUFFIXES = frozenset({".so", ".o", ".a", ".dylib", ".dll", ".pyd", ".pyc", ".pyo"})
@@ -172,6 +194,7 @@ def pack_package(pkg_dir: Path, *, version_override: str = "") -> tuple[bytes, s
         raise ValueError(f"not a package directory (missing {PACKAGE_FILE}): {src}")
 
     pkg = load_package(src)
+    validate_package_tree(src, pkg.entry.units_root, pkg_name=pkg.name)
     effective_manifest_bytes: bytes | None = None
     if version_override.strip():
         patched = _rewrite_package_version_toml(manifest_file.read_text(encoding="utf-8"), version_override.strip())
@@ -182,14 +205,17 @@ def pack_package(pkg_dir: Path, *, version_override: str = "") -> tuple[bytes, s
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=6) as tf:
         files: list[Path] = []
-        for dirpath, dirnames, filenames in os.walk(src):
+        for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
             dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS and not d.startswith("."))
             for fname in sorted(filenames):
                 if fname in _SKIP_FILES or fname.startswith("._"):
                     continue
                 if Path(fname).suffix.lower() in _SKIP_SUFFIXES:
                     continue
-                files.append(Path(dirpath) / fname)
+                fpath = Path(dirpath) / fname
+                if fpath.is_symlink():
+                    raise ValueError(f"package {pkg.name!r} contains forbidden symlink {fpath.relative_to(src).as_posix()!r}")
+                files.append(fpath)
         for fpath in sorted(files):
             rel = fpath.relative_to(src).as_posix()
             data = effective_manifest_bytes if (rel == PACKAGE_FILE and effective_manifest_bytes is not None) else fpath.read_bytes()
@@ -263,19 +289,29 @@ def manifest_from_index_record(rec: dict[str, Any], registry_url: str, *, cache_
     adapt_raw = m.get("adapt") or {}
     prov = rec.get("provenance") or {}
 
-    name = str(rec.get("name") or m.get("name") or "")
-    version = str(rec.get("version") or m.get("version") or "")
-    sha256 = str(rec.get("sha256") or "")
-    art_path = str(rec.get("artifact_path") or "")
+    name = validate_package_name(str(rec.get("name") or m.get("name") or ""))
+    version = str(rec.get("version") or m.get("version") or "").strip()
+    parse_version(version)
+    sha256 = validate_sha256(str(rec.get("sha256") or ""))
+    art_path = str(rec.get("artifact_path") or "").strip()
+    if "://" in art_path and not is_http_registry(art_path):
+        raise ValueError(f"index record for {name}@{version} has disallowed artifact URL scheme: {art_path!r}")
     if is_http_registry(art_path):
         art_url = art_path
     elif art_path.startswith("/"):
         art_url = f"{base}{art_path}"
-    else:
+    elif art_path:
         art_url = f"{base}/{art_path}"
+    else:
+        raise ValueError(f"index record for {name}@{version} missing artifact_path")
+    if not is_http_registry(art_url):
+        raise ValueError(f"index record for {name}@{version} has disallowed artifact URL scheme: {art_url!r}")
 
     cdir = cache_dir if cache_dir is not None else default_cache_dir()
-    virtual_root = cdir / "pkg" / name / version / (sha256[:12] or "unknown")
+    cache_pkg_root = (cdir / "pkg").resolve()
+    virtual_root = (cache_pkg_root / name / version / sha256[:12]).resolve()
+    if not virtual_root.is_relative_to(cache_pkg_root):
+        raise ValueError(f"index record for {name}@{version} resolves outside cache root")
 
     raw_roles = m.get("unit_service_roles") or ()
     service_roles: list[tuple[str, str, str]] = []
@@ -364,7 +400,7 @@ def fetch_remote_variants(
         req = urllib.request.Request(url, headers={"Accept": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                raw = resp.read()
+                raw = _read_bounded_http(resp, _MAX_INDEX_BYTES, f"index {url}")
             data = json.loads(raw.decode("utf-8"))
             idx_cache_dir.mkdir(parents=True, exist_ok=True)
             idx_cache_file.write_bytes(raw)
@@ -377,7 +413,14 @@ def fetch_remote_variants(
     for name, releases in pkgs_raw.items():
         if not isinstance(releases, list):
             continue
-        variants = [manifest_from_index_record(rec, base, cache_dir=cdir) for rec in releases if isinstance(rec, dict)]
+        variants: list[PackageManifest] = []
+        for rec in releases:
+            if not isinstance(rec, dict):
+                continue
+            try:
+                variants.append(manifest_from_index_record(rec, base, cache_dir=cdir))
+            except ValueError as exc:
+                print(f"warning: skipping invalid remote index record from {base}: {exc}", file=sys.stderr)
         if variants:
             out[str(name)] = tuple(variants)
     return out
@@ -386,23 +429,40 @@ def fetch_remote_variants(
 def _safe_extract_into(tarball_bytes: bytes, dest: Path) -> None:
     dest_resolved = dest.resolve()
     dest_resolved.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(fileobj=io.BytesIO(tarball_bytes), mode="r:gz") as tf:
-        for member in tf.getmembers():
-            raw_name = member.name
-            if raw_name.startswith("/") or "\\" in raw_name or ".." in Path(raw_name).parts:
-                raise RegistryError(f"unsafe tarball path {raw_name!r}")
-            if member.issym() or member.islnk():
-                raise RegistryError(f"refusing symlink in remote package tarball: {raw_name!r}")
-            target = (dest_resolved / raw_name).resolve()
-            if not target.is_relative_to(dest_resolved):
-                raise RegistryError(f"tarball path escapes target dir: {raw_name!r}")
-            if member.isdir():
-                target.mkdir(parents=True, exist_ok=True)
-            elif member.isfile():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                src = tf.extractfile(member)
-                if src is not None:
-                    target.write_bytes(src.read())
+    total_bytes = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(tarball_bytes), mode="r:gz") as tf:
+            members = tf.getmembers()
+            if len(members) > _MAX_TAR_MEMBERS:
+                raise RegistryError(f"remote package tarball exceeds {_MAX_TAR_MEMBERS} file limit")
+            for member in members:
+                raw_name = member.name
+                if raw_name.startswith("/") or "\\" in raw_name or ".." in Path(raw_name).parts:
+                    raise RegistryError(f"unsafe tarball path {raw_name!r}")
+                if member.issym() or member.islnk():
+                    raise RegistryError(f"refusing symlink in remote package tarball: {raw_name!r}")
+                target = (dest_resolved / raw_name).resolve()
+                if not target.is_relative_to(dest_resolved):
+                    raise RegistryError(f"tarball path escapes target dir: {raw_name!r}")
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                elif member.isfile():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    src = tf.extractfile(member)
+                    if src is not None:
+                        with open(target, "wb") as dst_fh:
+                            while True:
+                                chunk = src.read(65536)
+                                if not chunk:
+                                    break
+                                total_bytes += len(chunk)
+                                if total_bytes > _MAX_UNCOMPRESSED_BYTES:
+                                    raise RegistryError(
+                                        f"remote package tarball exceeds {_MAX_UNCOMPRESSED_BYTES // (1024 * 1024)} MiB uncompressed limit"
+                                    )
+                                dst_fh.write(chunk)
+    except (tarfile.TarError, EOFError, OSError) as exc:
+        raise RegistryError(f"corrupt remote package tarball: {exc}") from exc
 
 
 def _set_files_readonly(root: Path) -> None:
@@ -427,33 +487,52 @@ def materialize_package(
     """Download, verify SHA-256, cache, and load a remote :class:`PackageManifest` on disk."""
     if pkg.remote is None:
         return pkg
+    try:
+        safe_name = validate_package_name(pkg.name)
+        parse_version(pkg.version)
+        sha = validate_sha256(pkg.remote.sha256)
+    except ValueError as exc:
+        raise RegistryError(f"invalid remote package metadata for {pkg.name!r}@{pkg.version!r}: {exc}") from exc
+    if not is_http_registry(pkg.remote.artifact_url):
+        raise RegistryError(
+            f"refusing non-HTTP(S) artifact URL for {safe_name}@{pkg.version}: {pkg.remote.artifact_url!r}"
+        )
+
     cdir = cache_dir if cache_dir is not None else default_cache_dir()
-    sha = pkg.remote.sha256
-    target_dir = cdir / "pkg" / pkg.name / pkg.version / (sha[:12] or "unknown")
+    cache_pkg_root = (cdir / "pkg").resolve()
+    target_dir = (cache_pkg_root / safe_name / pkg.version / sha[:12]).resolve()
+    if not target_dir.is_relative_to(cache_pkg_root):
+        raise RegistryError(f"cache path for {safe_name}@{pkg.version} escapes cache root {cache_pkg_root}")
+
     if (target_dir / PACKAGE_FILE).is_file():
         loaded = load_package(target_dir)
+        if loaded.name != safe_name or loaded.version != pkg.version:
+            raise RegistryError(
+                f"cached package identity mismatch at {target_dir}: expected {safe_name}@{pkg.version}, "
+                f"found {loaded.name}@{loaded.version}"
+            )
         return replace(loaded, remote=pkg.remote)
 
     if offline:
         raise RegistryError(
-            f"offline mode requested but {pkg.name}@{pkg.version} ({sha[:12]}) is not cached at {target_dir}"
+            f"offline mode requested but {safe_name}@{pkg.version} ({sha[:12]}) is not cached at {target_dir}"
         )
 
     req = urllib.request.Request(pkg.remote.artifact_url)
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            raw = resp.read()
+            raw = _read_bounded_http(resp, _MAX_ARTIFACT_BYTES, f"artifact {pkg.remote.artifact_url}")
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise RegistryError(f"failed to download {pkg.remote.artifact_url}: {exc}") from exc
 
     got_sha = hashlib.sha256(raw).hexdigest()
-    if sha and got_sha != sha:
+    if got_sha != sha:
         raise RegistryError(
-            f"SHA-256 mismatch for {pkg.name}@{pkg.version}: expected {sha}, got {got_sha}"
+            f"SHA-256 mismatch for {safe_name}@{pkg.version}: expected {sha}, got {got_sha}"
         )
 
     target_dir.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dir = Path(tempfile.mkdtemp(prefix=f".dl-{pkg.name}-", dir=str(target_dir.parent)))
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f".dl-{safe_name}-", dir=str(target_dir.parent)))
     try:
         _safe_extract_into(raw, tmp_dir)
         extracted_root = tmp_dir
@@ -462,13 +541,20 @@ def materialize_package(
             if len(subdirs) == 1 and (subdirs[0] / PACKAGE_FILE).is_file():
                 extracted_root = subdirs[0]
             else:
-                raise RegistryError(f"downloaded tarball for {pkg.name}@{pkg.version} missing {PACKAGE_FILE}")
+                raise RegistryError(f"downloaded tarball for {safe_name}@{pkg.version} missing {PACKAGE_FILE}")
         if extracted_root != tmp_dir:
-            final_tmp = Path(tempfile.mkdtemp(prefix=f".dl-norm-{pkg.name}-", dir=str(target_dir.parent)))
+            final_tmp = Path(tempfile.mkdtemp(prefix=f".dl-norm-{safe_name}-", dir=str(target_dir.parent)))
             shutil.rmtree(final_tmp)
             extracted_root.rename(final_tmp)
             shutil.rmtree(tmp_dir, ignore_errors=True)
             tmp_dir = final_tmp
+        loaded_tmp = load_package(tmp_dir)
+        if loaded_tmp.name != safe_name or loaded_tmp.version != pkg.version:
+            raise RegistryError(
+                f"downloaded package identity mismatch: index advertised {safe_name}@{pkg.version}, "
+                f"but tarball contains {loaded_tmp.name}@{loaded_tmp.version}"
+            )
+        validate_package_tree(tmp_dir, loaded_tmp.entry.units_root, pkg_name=loaded_tmp.name)
         _set_files_readonly(tmp_dir)
         try:
             tmp_dir.rename(target_dir)
@@ -480,6 +566,11 @@ def materialize_package(
         raise
 
     loaded = load_package(target_dir)
+    if loaded.name != safe_name or loaded.version != pkg.version:
+        raise RegistryError(
+            f"materialized package identity mismatch: expected {safe_name}@{pkg.version}, "
+            f"got {loaded.name}@{loaded.version}"
+        )
     return replace(loaded, remote=pkg.remote)
 
 
@@ -521,6 +612,7 @@ def publish_package(
     git_repo: str = "",
     git_branch: str = "",
     git_commit: str = "",
+    auth_token: str = "",
     timeout_s: float = 60.0,
 ) -> dict[str, Any]:
     """Pack and publish ``pkg_dir`` to ``registry_url``."""
@@ -542,6 +634,9 @@ def publish_package(
     )
     url = f"{base}/v1/publish?{params}"
     headers: dict[str, str] = {"Content-Type": "application/gzip"}
+    token = auth_token.strip() or os.environ.get("RSINFER_REGISTRY_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     for h_key, h_val in (
         ("X-RSInfer-Publisher", eff_publisher),
         ("X-RSInfer-Git-Repo", eff_repo),
@@ -578,17 +673,22 @@ def yank_package(
     yanked: bool = True,
     reason: str = "",
     variant_key: str = "",
+    auth_token: str = "",
     timeout_s: float = 15.0,
 ) -> dict[str, Any]:
     """Yank or unyank ``name@version`` on ``registry_url``."""
     base = registry_url.rstrip("/")
     url = f"{base}/v1/packages/{quote(name, safe='')}/{quote(version, safe='')}/yank"
     payload = json.dumps({"yanked": yanked, "reason": reason, "variant_key": variant_key}).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    token = auth_token.strip() or os.environ.get("RSINFER_REGISTRY_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(
         url,
         data=payload,
         method="POST",
-        headers={"Content-Type": "application/json"},
+        headers=headers,
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:

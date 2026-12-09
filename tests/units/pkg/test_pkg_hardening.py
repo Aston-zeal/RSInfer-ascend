@@ -417,3 +417,293 @@ def test_config_unset_publisher_adapt_commands_and_serve_validation(
         check=False,
     )
     assert proc2.returncode == 0, proc2.stderr
+
+
+def test_remote_index_and_lockfile_security_guards(tmp_path: Path) -> None:
+    """Block cache path traversal, file:// SSRF, empty SHA-256 bypass, and package identity spoofing."""
+    from deploy.pkg.env import _version_matches
+    from deploy.pkg.registry import (
+        RegistryError,
+        manifest_from_index_record,
+        materialize_artifact_url,
+        pack_package,
+    )
+    from deploy.pkg.workspace import read_lockfile_path
+
+    valid_sha = "a" * 64
+    base_rec = {
+        "name": "good-pkg",
+        "version": "0.1.0",
+        "sha256": valid_sha,
+        "artifact_path": "/v1/artifacts/good-pkg/0.1.0/good.tar.gz",
+        "manifest": {"name": "good-pkg", "version": "0.1.0", "category": "policy"},
+    }
+    for bad_fields in (
+        {"name": "../../evil"},
+        {"name": "/tmp/pwn"},
+        {"sha256": ""},
+        {"sha256": "not-hex"},
+        {"artifact_path": "file:///etc/passwd"},
+    ):
+        rec = {**base_rec, **bad_fields}
+        with pytest.raises(ValueError):
+            manifest_from_index_record(rec, "https://example.invalid/reg", cache_dir=tmp_path / "cache")
+
+    with pytest.raises(RegistryError, match="non-HTTP|disallowed"):
+        materialize_artifact_url("good-pkg", "0.1.0", "file:///etc/passwd", valid_sha, cache_dir=tmp_path / "cache")
+
+    # Spoofed tarball: index advertises pkg-a@0.1.0, but archive contains pkg-b@0.1.0.
+    spoof_dir = _make_sample_pkg(tmp_path / "spoof-src", name="pkg-b", version="0.1.0")
+    tar_bytes, tar_sha, _ = pack_package(spoof_dir)
+    site = tmp_path / "spoof-site"
+    (site / "pkg-a.tar.gz").parent.mkdir(parents=True, exist_ok=True)
+    (site / "pkg-a.tar.gz").write_bytes(tar_bytes)
+    srv, url = _serve_dir(site)
+    try:
+        with pytest.raises(RegistryError, match="identity mismatch"):
+            materialize_artifact_url(
+                "pkg-a",
+                "0.1.0",
+                f"{url}/pkg-a.tar.gz",
+                tar_sha,
+                cache_dir=tmp_path / "cache-spoof",
+            )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Crafted lockfile with traversal name, file:// URL, or escaping recipe path must be rejected.
+    for bad_lock in (
+        '[workspace]\n[profile]\n[[packages]]\nname = "../evil"\nversion = "0.1.0"\n',
+        '[workspace]\n[profile]\n[[packages]]\nname = "good-pkg"\nversion = "0.1.0"\nsource_type = "registry"\nartifact_url = "file:///etc/passwd"\n',
+        '[workspace]\n[profile]\n[[packages]]\nname = "good-pkg"\nversion = "0.1.0"\nroot = "pkg"\nrecipe = "../escape.py"\n',
+    ):
+        lp = tmp_path / f"bad-{abs(hash(bad_lock))}.lock.toml"
+        lp.write_text(bad_lock, encoding="utf-8")
+        with pytest.raises(WorkspaceError):
+            read_lockfile_path(lp)
+
+    # env._version_matches handles mixed-length tuples & ~= cleanly.
+    assert _version_matches("13.0", ">=13.0.0") is True
+    assert _version_matches("3.12.0", "<=3.12") is True
+    assert _version_matches("11.0", "~=13.0") is False
+    assert _version_matches("13.2", "~=13.0") is True
+
+
+def test_symlink_escape_pack_core_guard_xss_and_registry_auth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject symlinks & core paths at pack/install/publish; prevent XSS and enforce optional Bearer auth."""
+    import urllib.error
+    import urllib.request
+
+    from deploy.pkg.registry import RegistryError, pack_package
+    from deploy.pkg.registry_server import safe_json_for_script
+
+    # 1. File symlink, directory symlink, and broken symlink inside units/ are rejected everywhere.
+    secret_file = tmp_path / "host_secret.txt"
+    secret_file.write_text("TOP_SECRET\n", encoding="utf-8")
+    for kind in ("file_sym", "dir_sym", "broken_sym"):
+        pdir = _write_pkg(tmp_path / f"sym-{kind}", name=f"sym-{kind}", category="policy")
+        udir = pdir / "units" / "policies" / "sneaky"
+        udir.mkdir(parents=True, exist_ok=True)
+        if kind == "file_sym":
+            (udir / "leak.py").symlink_to(secret_file)
+        elif kind == "dir_sym":
+            (udir / "leak_dir").symlink_to(tmp_path)
+        else:
+            (udir / "dangling.py").symlink_to(tmp_path / "does-not-exist-999")
+        with pytest.raises(ValueError, match="forbidden symlink"):
+            pack_package(pdir)
+        pkg = load_package(pdir)
+        for mode in ("copy", "symlink"):
+            with pytest.raises(WorkspaceError, match="forbidden symlink"):
+                assemble_workspace(
+                    tmp_path / f"ws-{kind}-{mode}",
+                    REPO,
+                    [pkg],
+                    TargetProfile(device="cpu"),
+                    mode=mode,
+                    requested=[pkg.name],
+                )
+        with pytest.raises(ValueError, match="forbidden symlink"):
+            create_adapt_scaffold(pkg, TargetProfile(device="cpu"), tmp_path / f"ad-{kind}", repo_root=REPO)
+
+    # 2. Reserved core paths are rejected at pack time (blocks build-static & publish).
+    core_pdir = _write_pkg(tmp_path / "core-pwn", name="core-pwn", category="policy")
+    (core_pdir / "units" / "core").mkdir(parents=True, exist_ok=True)
+    (core_pdir / "units" / "core" / "evil.py").write_text("# bad\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="reserved core path"):
+        pack_package(core_pdir)
+
+    # 3. XSS escaping + Host header sanitization + Bearer auth + corrupt POST 400 handling.
+    assert "</script>" not in safe_json_for_script({"x": "</script><script>alert(1)</script>"})
+
+    monkeypatch.delenv("RSINFER_REGISTRY_TOKEN", raising=False)
+    srv = RegistryServer("127.0.0.1", 0, tmp_path / "auth-reg", auth_token="secret-tok-123")
+    srv.start_background()
+    try:
+        xss_pkg = _make_sample_pkg(tmp_path / "xss-src", name="policy-xss", version="0.1.0", marker="</script><script>alert(1)</script>")
+        # Missing auth -> 401
+        with pytest.raises(RegistryError, match="401"):
+            publish_package(xss_pkg, srv.url, publisher="alice")
+        # Valid auth via env -> 201
+        monkeypatch.setenv("RSINFER_REGISTRY_TOKEN", "secret-tok-123")
+        res = publish_package(xss_pkg, srv.url, publisher="alice")
+        assert res["ok"] is True
+
+        # GET / with malicious Host header & stored XSS description must NOT contain raw </script><script>
+        req = urllib.request.Request(f"{srv.url}/", headers={"Host": "evil</script><script>alert(1)</script>"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            page = resp.read().decode("utf-8")
+        assert "</script><script>alert(1)</script>" not in page
+
+        # Corrupt gzip upload returns HTTP 400 (not 500)
+        bad_gz = urllib.request.Request(
+            f"{srv.url}/v1/publish",
+            data=b"\x1f\x8b\x08\x00corrupt",
+            method="POST",
+            headers={"Authorization": "Bearer secret-tok-123", "Content-Type": "application/gzip"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_gz:
+            urllib.request.urlopen(bad_gz, timeout=5)
+        assert exc_gz.value.code == 400
+
+        # Non-object JSON body on /yank returns HTTP 400 (not 500)
+        bad_yank = urllib.request.Request(
+            f"{srv.url}/v1/packages/policy-xss/0.1.0/yank",
+            data=b"[1, 2, 3]",
+            method="POST",
+            headers={"Authorization": "Bearer secret-tok-123", "Content-Type": "application/json"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_yk:
+            urllib.request.urlopen(bad_yank, timeout=5)
+        assert exc_yk.value.code == 400
+    finally:
+        srv.close()
+
+
+def test_inplace_merge_immutability_corrupt_managed_upgrade_and_resolver_edges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Cover in-place build-static immutability, corrupt managed-files recovery, in-place upgrades, and resolver bugs."""
+    import json
+
+    from deploy.pkg.resolver import _select_variant
+
+    _isolate_env(tmp_path, monkeypatch)
+
+    # 1. In-place build-static --merge-index must NOT overwrite existing tarball before conflict check
+    #    and content_digest must match canonical 16-char PackageManifest.content_digest().
+    src_v1 = tmp_path / "st-v1"
+    p_v1 = _make_static_pkg(src_v1, "policy-imm", "0.1.0", "policy.order@1", "policies.imm_ord")
+    site = tmp_path / "site-inplace"
+    summary = build_static_registry([src_v1], site)
+    idx = json.loads((site / "v1" / "index.json").read_text(encoding="utf-8"))
+    assert idx["packages"]["policy-imm"][0]["content_digest"] == load_package(p_v1).content_digest()
+    orig_tar = summary.artifacts[0].read_bytes()
+
+    src_mut = tmp_path / "st-mut"
+    p_mut = _make_static_pkg(src_mut, "policy-imm", "0.1.0", "policy.order@1", "policies.imm_ord")
+    (p_mut / "units" / "policies" / "imm_ord" / "unit.py").write_text("# changed\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="immutable release conflict"):
+        build_static_registry([src_mut], site, merge_existing_index=site / "v1" / "index.json")
+    assert summary.artifacts[0].read_bytes() == orig_tar
+
+    # 2. Corrupt managed-files.json returns clean error & recovers with --force-overwrite.
+    reg_dir = _build_toy_registry(tmp_path)
+    ws = tmp_path / "ws-managed"
+    assert _cli_run(
+        ["pkg", "install", "policy-order-a", "-w", str(ws), "--registry", str(reg_dir), "--device", "cpu", "--no-probe-runtimes"]
+    ) == 0
+    (ws / ".rsinfer" / "managed-files.json").write_text("{corrupt", encoding="utf-8")
+    assert _cli_run(["pkg", "status", "-w", str(ws)]) == 1
+    assert "corrupt managed-files" in capsys.readouterr().err
+    assert _cli_run(
+        [
+            "pkg", "install", "policy-order-a",
+            "-w", str(ws),
+            "--registry", str(reg_dir),
+            "--device", "cpu",
+            "--no-probe-runtimes",
+            "--force-overwrite",
+        ]
+    ) == 0
+    assert workspace_status(ws).dirty is False
+
+    # 3. Invalid --version on pkg export fails cleanly and does NOT leave output dir behind.
+    bad_exp = tmp_path / "exp-badver"
+    assert _cli_run(["pkg", "export", "policy-order-a", "-w", str(ws), "-o", str(bad_exp), "--version", "../0.9.9"]) == 1
+    assert not bad_exp.exists()
+    capsys.readouterr()
+
+    # 4. In-place upgrade (0.1.0 -> 0.2.0 -> unpinned 0.3.0) succeeds without false version conflict!
+    bare = _make_bare_repo(tmp_path)
+    srv = RegistryServer("127.0.0.1", 0, tmp_path / "upg-reg")
+    srv.start_background()
+    try:
+        for v in ("0.1.0", "0.2.0", "0.3.0"):
+            publish_package(_make_sample_pkg(tmp_path / f"upg-{v}", version=v, marker=v), srv.url, publisher="alice")
+        ws_upg = tmp_path / "ws-upg"
+        assert _cli_run(
+            ["pkg", "install", "policy-demo==0.1.0", "-w", str(ws_upg), "--registry", srv.url, "--no-builtin", "--device", "cpu", "--no-probe-runtimes"],
+            repo_root=bare,
+        ) == 0
+        assert read_lockfile(ws_upg).packages[0].version == "0.1.0"  # type: ignore[union-attr]
+
+        assert _cli_run(
+            ["pkg", "install", "policy-demo==0.2.0", "-w", str(ws_upg), "--registry", srv.url, "--no-builtin", "--device", "cpu", "--no-probe-runtimes"],
+            repo_root=bare,
+        ) == 0
+        assert read_lockfile(ws_upg).packages[0].version == "0.2.0"  # type: ignore[union-attr]
+
+        assert _cli_run(
+            ["pkg", "install", "policy-demo", "-w", str(ws_upg), "--registry", srv.url, "--no-builtin", "--device", "cpu", "--no-probe-runtimes"],
+            repo_root=bare,
+        ) == 0
+        assert read_lockfile(ws_upg).packages[0].version == "0.3.0"  # type: ignore[union-attr]
+
+        # pkg adapt with nonexistent exact version fails cleanly instead of silently picking another version.
+        assert _cli_run(
+            ["pkg", "adapt", "policy-demo==9.9.9", "--out", str(tmp_path / "ad-999"), "--registry", srv.url, "--no-builtin"],
+            repo_root=bare,
+        ) == 1
+        assert "matches version" in capsys.readouterr().err
+    finally:
+        srv.close()
+
+    # 5. Resolver specificity tie-breaker (hardware-specific beats generic at same version) &
+    #    transitive range narrowing across BFS depths (a -> lib>=0.1.0, b -> c -> lib<0.3.0 => lib@0.2.0).
+    p_gen = load_package(_write_pkg(tmp_path / "spec-gen", name="kern-x", version="0.1.0", category="kernel", devices=["cuda"]))
+    p_sm100 = load_package(_write_pkg(tmp_path / "spec-sm100", name="kern-x", version="0.1.0", category="kernel", devices=["cuda"], archs=["sm100"]))
+    picked, _ = _select_variant([p_gen, p_sm100], TargetProfile(device="cuda", arch="sm100"))
+    assert picked is not None and picked.compat.archs == ("sm100",)
+
+    lib_v1 = load_package(_write_pkg(tmp_path / "t-lib-1", name="lib-x", version="0.1.0", category="layer"))
+    lib_v2 = load_package(_write_pkg(tmp_path / "t-lib-2", name="lib-x", version="0.2.0", category="layer"))
+    lib_v3 = load_package(_write_pkg(tmp_path / "t-lib-3", name="lib-x", version="0.3.0", category="layer"))
+    pkg_a = load_package(_write_pkg(tmp_path / "t-a", name="pkg-a", version="0.1.0", category="policy", requires_pkgs=["lib-x>=0.1.0"]))
+    pkg_c = load_package(_write_pkg(tmp_path / "t-c", name="pkg-c", version="0.1.0", category="policy", requires_pkgs=["lib-x<0.3.0"]))
+    pkg_b = load_package(_write_pkg(tmp_path / "t-b", name="pkg-b", version="0.1.0", category="policy", requires_pkgs=["pkg-c"]))
+    res_narrow = resolve_packages(
+        ["pkg-a", "pkg-b"],
+        {"lib-x": (lib_v3, lib_v2, lib_v1), "pkg-a": (pkg_a,), "pkg-b": (pkg_b,), "pkg-c": (pkg_c,)},
+        TargetProfile(device="cpu"),
+    )
+    assert res_narrow.ok, res_narrow.errors
+    assert next(p for p in res_narrow.packages if p.name == "lib-x").version == "0.2.0"
+
+    # 6. pkg remove of recommended-only package hints --no-recommends.
+    ws_rec = tmp_path / "ws-rec"
+    assert _cli_run(
+        [
+            "pkg", "install", "toy-model",
+            "-w", str(ws_rec),
+            "--registry", str(reg_dir),
+            "--device", "cuda", "--arch", "sm100", "--no-probe-runtimes",
+        ]
+    ) == 0
+    capsys.readouterr()
+    assert _cli_run(["pkg", "remove", "kernels-sm100-fast", "-w", str(ws_rec), "--registry", str(reg_dir)]) == 1
+    assert "--no-recommends" in capsys.readouterr().err
+    assert _cli_run(["pkg", "remove", "kernels-sm100-fast", "-w", str(ws_rec), "--registry", str(reg_dir), "--no-recommends"]) == 0

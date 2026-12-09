@@ -105,7 +105,7 @@ def verify_workspace(
 
     # Gate 3: Optional package verify pytest suites isolated to candidate engine_dir
     if run_pytest:
-        test_paths, missing = _collect_verify_tests(loaded_pkgs, effective_repo)
+        test_paths, missing = _collect_verify_tests(loaded_pkgs)
         if missing:
             gates.append(
                 GateResult(
@@ -251,7 +251,6 @@ def _gate2_pyright(engine_dir: Path, repo_root: Path) -> GateResult:
 
 def _collect_verify_tests(
     packages: Sequence[PackageManifest],
-    repo_root: Path,
 ) -> tuple[list[str], list[str]]:
     """Resolve declared ``[verify].pytest`` entries; report any missing test path as an error."""
     found: list[str] = []
@@ -259,11 +258,8 @@ def _collect_verify_tests(
     for pkg in packages:
         for rel in pkg.verify.pytest:
             pkg_local = (pkg.root / rel).resolve()
-            repo_local = (repo_root / rel).resolve()
             if pkg_local.exists():
                 target = str(pkg_local)
-            elif repo_local.exists():
-                target = str(repo_local)
             else:
                 missing.append(f"{pkg.name}: declared verify test {rel!r} does not exist")
                 continue

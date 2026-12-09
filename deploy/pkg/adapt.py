@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .env import TargetProfile, check_compat
-from .manifest import PackageManifest
+from .manifest import PackageManifest, ensure_no_symlinks_under
 
 
 def cli_prefix(repo_root: Path) -> str:
@@ -70,6 +70,7 @@ def create_adapt_scaffold(
     Refuses to overwrite an existing ``<out_dir>/<pkg.name>`` directory unless ``force=True``,
     so repeated invocations never erase in-progress agent edits.
     """
+    ensure_no_symlinks_under(pkg.root, label=pkg.name)
     out = out_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
     pkg_dst = out / pkg.name

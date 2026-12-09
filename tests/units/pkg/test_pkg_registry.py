@@ -461,6 +461,3 @@ def test_multi_model_incremental_install_orders_and_verify(
         for other in order:
             if other != model:
                 assert f"models.{other}" not in w_units
-        for other in order:
-            if other != model:
-                assert f"models.{other}" not in w_units

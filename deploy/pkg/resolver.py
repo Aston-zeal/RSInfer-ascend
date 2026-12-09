@@ -15,6 +15,7 @@ from .versioning import (
     parse_requirement,
     specifier_allows_prerelease,
     version_matches,
+    version_sort_key,
 )
 
 
@@ -100,8 +101,8 @@ def _select_variant(
     ]
     if not filtered:
         return None, None
-    # First compatible variant in registry priority order wins (within each registry, newer
-    # versions are ordered first; hardware-specific builds beat generic siblings at same priority).
+    # Highest compatible version wins across registries; for identical (name, version),
+    # hardware-specific builds beat generic builds and earlier registries win ties.
     compat_hits: list[tuple[int, int, PackageManifest, CompatCheck]] = []
     near_hits: list[tuple[float, int, PackageManifest, CompatCheck]] = []
     for idx, pkg in enumerate(filtered):
@@ -112,7 +113,8 @@ def _select_variant(
         else:
             near_hits.append((chk.near_match_score, -idx, pkg, chk))
     if compat_hits:
-        compat_hits.sort(key=lambda item: (item[0], item[1]))
+        compat_hits.sort(key=lambda item: (item[1], item[0]))
+        compat_hits.sort(key=lambda item: version_sort_key(item[2].version), reverse=True)
         _, _, pkg, chk = compat_hits[0]
         return pkg, chk
     near_hits.sort(key=lambda item: (-item[0], -item[1]))
@@ -129,6 +131,7 @@ def resolve_packages(
     include_recommends: bool = True,
     allow_multiple_models: bool = False,
     allow_prerelease: bool = False,
+    has_registries: bool | None = None,
 ) -> ResolveResult:
     """Resolve ``requested`` (plus ``existing``) packages and virtual capabilities for ``profile``."""
     variants_map = _normalize_registry(registry)
@@ -197,7 +200,7 @@ def resolve_packages(
                     lower_to_real = {k.lower(): k for k in variants_map}
                     pretty = ", ".join(lower_to_real[s] for s in suggestions)
                     errors.append(f"unknown package {spec!r} (did you mean: {pretty}?)")
-                elif not variants_map:
+                elif not variants_map and has_registries is not True:
                     errors.append(
                         f"unknown package {spec!r} (no package registries configured; "
                         "run `rsinfer pkg config set-registry https://open-agent-infra.github.io/rsinfer-packages` "
@@ -222,8 +225,11 @@ def resolve_packages(
                 pkg_name, pinned_ver, is_required, pinned_pkg = queue.popleft()
                 if pkg_name in visited:
                     if pinned_ver and pkg_name in selected and not version_matches(selected[pkg_name].version, pinned_ver):
-                        merged_hint = _combine_specs(pin_hints.get(pkg_name, ""), pinned_ver)
-                        if pkg_name not in explicit_pins and merged_hint != pin_hints.get(pkg_name, ""):
+                        merged_hint = _combine_specs(
+                            _combine_specs(pin_hints.get(pkg_name, ""), explicit_pins.get(pkg_name, "")),
+                            pinned_ver,
+                        )
+                        if merged_hint != pin_hints.get(pkg_name, ""):
                             pin_hints[pkg_name] = merged_hint
                             newly_pinned = True
                         else:
@@ -316,12 +322,13 @@ def resolve_packages(
                         if dep_ver:
                             required_versions.append((pkg.name, dep_name, dep_ver))
                         if dep_name not in visited:
-                            if dep_ver:
-                                explicit_pins[dep_name] = _combine_specs(explicit_pins.get(dep_name, ""), dep_ver)
                             queue.append((dep_name, _combine_specs(dep_ver, pin_hints.get(dep_name, "")), True, None))
                         elif dep_ver and dep_name in selected and not version_matches(selected[dep_name].version, dep_ver):
-                            merged_hint = _combine_specs(pin_hints.get(dep_name, ""), dep_ver)
-                            if dep_name not in explicit_pins and merged_hint != pin_hints.get(dep_name, ""):
+                            merged_hint = _combine_specs(
+                                _combine_specs(pin_hints.get(dep_name, ""), explicit_pins.get(dep_name, "")),
+                                dep_ver,
+                            )
+                            if merged_hint != pin_hints.get(dep_name, ""):
                                 pin_hints[dep_name] = merged_hint
                                 newly_pinned = True
                             else:

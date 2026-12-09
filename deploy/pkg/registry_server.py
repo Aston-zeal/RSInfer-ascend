@@ -10,15 +10,19 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import html
 import io
 import json
+import os
 import re
 import sqlite3
+import sys
 import tarfile
 import tempfile
 import threading
 import time
+import zlib
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from http import HTTPStatus
@@ -28,13 +32,28 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import PACKAGE_FILE
-from .manifest import PackageManifest, load_package
+from .manifest import PackageManifest, load_package, validate_package_tree
 from .versioning import parse_version, version_sort_key
 
 _FORBIDDEN_SUFFIXES = frozenset({".so", ".o", ".a", ".dylib", ".dll", ".pyd", ".pyc", ".pyo"})
 _FORBIDDEN_PARTS = frozenset({"__pycache__", ".git"})
-_MAX_UPLOAD_BYTES = 128 * 1024 * 1024  # 128 MiB per source package tarball
+_MAX_UPLOAD_BYTES = 128 * 1024 * 1024         # 128 MiB compressed tarball
+_MAX_TAR_MEMBERS = 10_000
+_MAX_UNCOMPRESSED_BYTES = 512 * 1024 * 1024   # 512 MiB uncompressed content
 _SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_VALID_HOST_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]+$")
+
+
+def safe_json_for_script(obj: Any) -> str:
+    """Serialize ``obj`` for safe embedding inside an HTML ``<script>`` tag (blocks XSS breakout)."""
+    raw = json.dumps(obj, ensure_ascii=False)
+    return (
+        raw.replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 def make_variant_key(archs: Sequence[str], cuda: str) -> str:
@@ -99,6 +118,8 @@ def _safe_extract_tarball(data: bytes, dest: Path) -> Path:
         members = tf.getmembers()
         if not members:
             raise ValueError("tarball contains no files")
+        if len(members) > _MAX_TAR_MEMBERS:
+            raise ValueError(f"tarball exceeds {_MAX_TAR_MEMBERS} file limit")
         dest_resolved = dest.resolve()
         for member in members:
             raw_name = member.name
@@ -118,6 +139,7 @@ def _safe_extract_tarball(data: bytes, dest: Path) -> Path:
             target = (dest_resolved / raw_name).resolve()
             if not target.is_relative_to(dest_resolved):
                 raise ValueError(f"tarball member escapes extraction root: {raw_name!r}")
+        total_bytes = 0
         for member in members:
             if member.isdir():
                 (dest_resolved / member.name).mkdir(parents=True, exist_ok=True)
@@ -126,7 +148,17 @@ def _safe_extract_tarball(data: bytes, dest: Path) -> Path:
                 out.parent.mkdir(parents=True, exist_ok=True)
                 src = tf.extractfile(member)
                 if src is not None:
-                    out.write_bytes(src.read())
+                    with open(out, "wb") as dst_fh:
+                        while True:
+                            chunk = src.read(65536)
+                            if not chunk:
+                                break
+                            total_bytes += len(chunk)
+                            if total_bytes > _MAX_UNCOMPRESSED_BYTES:
+                                raise ValueError(
+                                    f"tarball exceeds {_MAX_UNCOMPRESSED_BYTES // (1024 * 1024)} MiB uncompressed limit"
+                                )
+                            dst_fh.write(chunk)
 
     if (dest / PACKAGE_FILE).is_file():
         return dest
@@ -226,6 +258,7 @@ class RegistryStore:
         with tempfile.TemporaryDirectory(prefix="rsinfer-reg-pub-") as td:
             pkg_root = _safe_extract_tarball(tarball_bytes, Path(td))
             pkg = load_package(pkg_root)
+            validate_package_tree(pkg_root, pkg.entry.units_root, pkg_name=pkg.name)
             # Enforce parseable PEP 440 version so dev/local/semver ordering is unambiguous.
             parse_version(pkg.version)
             variant_key = make_variant_key(pkg.compat.archs, pkg.compat.cuda)
@@ -356,7 +389,7 @@ class RegistryStore:
 def _render_web_ui(store: RegistryStore, base_url: str) -> str:
     index = store.get_index()
     pkgs_count, rels_count = store.stats()
-    payload = json.dumps({"base_url": base_url, "packages": index}, ensure_ascii=False)
+    payload = safe_json_for_script({"base_url": base_url, "packages": index})
     safe_base = html.escape(base_url)
     return f"""<!doctype html>
 <html lang="en">
@@ -458,9 +491,16 @@ class _RegistryHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, server_address: tuple[str, int], store: RegistryStore, public_url: str = "") -> None:
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        store: RegistryStore,
+        public_url: str = "",
+        auth_token: str = "",
+    ) -> None:
         self.store = store
         self.public_url = public_url.rstrip("/")
+        self.auth_token = auth_token.strip()
         super().__init__(server_address, _RegistryRequestHandler)
 
 
@@ -482,8 +522,23 @@ class _RegistryRequestHandler(BaseHTTPRequestHandler):
     def _base_url(self) -> str:
         if self.server.public_url:
             return self.server.public_url
-        host = self.headers.get("Host") or f"127.0.0.1:{self.server.server_port}"
+        raw_host = (self.headers.get("Host") or "").strip()
+        if raw_host and _VALID_HOST_RE.match(raw_host):
+            host = raw_host
+        else:
+            host = f"127.0.0.1:{self.server.server_port}"
         return f"http://{host}"
+
+    def _check_write_auth(self) -> bool:
+        expected = self.server.auth_token
+        if not expected:
+            return True
+        auth = (self.headers.get("Authorization") or "").strip()
+        prefix = "Bearer "
+        if not auth.startswith(prefix) or not hmac.compare_digest(auth[len(prefix) :], expected):
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized: valid Bearer token required"})
+            return False
+        return True
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -541,6 +596,8 @@ class _RegistryRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"not found: {path}"})
 
     def do_POST(self) -> None:
+        if not self._check_write_auth():
+            return
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
         query = parse_qs(parsed.query)
@@ -573,7 +630,7 @@ class _RegistryRequestHandler(BaseHTTPRequestHandler):
             except RegistryConflictError as exc:
                 self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
                 return
-            except (ValueError, tarfile.TarError) as exc:
+            except (ValueError, tarfile.TarError, EOFError, zlib.error, OSError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
             status = HTTPStatus.CREATED if created else HTTPStatus.OK
@@ -592,6 +649,9 @@ class _RegistryRequestHandler(BaseHTTPRequestHandler):
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"invalid JSON: {exc}"})
                 return
+            if not isinstance(req, dict):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "yank request body must be a JSON object"})
+                return
             yanked = bool(req.get("yanked", True))
             reason = str(req.get("reason", ""))
             variant_key = str(req.get("variant_key", ""))
@@ -608,9 +668,17 @@ class _RegistryRequestHandler(BaseHTTPRequestHandler):
 class RegistryServer:
     """Lifecycle wrapper around the HTTP registry server (for CLI and in-process tests)."""
 
-    def __init__(self, host: str, port: int, data_dir: Path, *, public_url: str = "") -> None:
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        data_dir: Path,
+        *,
+        public_url: str = "",
+        auth_token: str = "",
+    ) -> None:
         self.store = RegistryStore(data_dir)
-        self._httpd = _RegistryHTTPServer((host, port), self.store, public_url=public_url)
+        self._httpd = _RegistryHTTPServer((host, port), self.store, public_url=public_url, auth_token=auth_token)
         self._thread: threading.Thread | None = None
 
     @property
@@ -640,13 +708,22 @@ class RegistryServer:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the RSInfer HTTP Package Registry server")
-    parser.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8900, help="Listen port (default: 8900)")
     parser.add_argument("--data-dir", type=Path, required=True, help="Directory for registry.sqlite and artifacts/")
     parser.add_argument("--public-url", default="", help="Advertised base URL for Web UI hints (e.g. http://127.0.0.1:8900)")
+    parser.add_argument("--auth-token", default="", help="Optional Bearer token required for POST /v1/publish and /yank (or set RSINFER_REGISTRY_TOKEN)")
     args = parser.parse_args(argv)
 
-    srv = RegistryServer(args.host, args.port, args.data_dir, public_url=args.public_url)
+    token = args.auth_token.strip() or os.environ.get("RSINFER_REGISTRY_TOKEN", "").strip()
+    if args.host not in ("127.0.0.1", "localhost", "::1") and not token:
+        print(
+            f"warning: serving unauthenticated write endpoints on {args.host}:{args.port}; "
+            "pass --auth-token or set RSINFER_REGISTRY_TOKEN for non-loopback deployments",
+            file=sys.stderr,
+            flush=True,
+        )
+    srv = RegistryServer(args.host, args.port, args.data_dir, public_url=args.public_url, auth_token=token)
     print(f"RSInfer Package Registry listening on http://{args.host}:{srv.port} (data={args.data_dir.resolve()})", flush=True)
     try:
         srv.serve_forever()

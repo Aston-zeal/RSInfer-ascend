@@ -14,7 +14,6 @@ archives and emits a fully static directory tree compatible with :class:`deploy.
 
 from __future__ import annotations
 
-import hashlib
 import html
 import json
 import shutil
@@ -26,7 +25,7 @@ from typing import Any
 
 from .manifest import discover_variants
 from .registry import _detect_git_provenance, pack_package
-from .registry_server import make_variant_key, serialize_manifest
+from .registry_server import make_variant_key, safe_json_for_script, serialize_manifest
 from .versioning import version_sort_key
 
 
@@ -43,7 +42,7 @@ def _render_static_ui(index: dict[str, list[dict[str, Any]]], *, base_url: str, 
     pkgs_count = len(index)
     rels_count = sum(len(v) for v in index.values())
     display_base = base_url.rstrip("/") if base_url.strip() else "https://open-agent-infra.github.io/rsinfer-packages"
-    payload = json.dumps({"base_url": display_base, "packages": index}, ensure_ascii=False)
+    payload = safe_json_for_script({"base_url": display_base, "packages": index})
     safe_base = html.escape(display_base)
     safe_title = html.escape(title)
     return f"""<!doctype html>
@@ -174,8 +173,6 @@ def build_static_registry(
     """
     out = out_dir.resolve()
     v1_dir = out / "v1"
-    v1_dir.mkdir(parents=True, exist_ok=True)
-    (out / ".nojekyll").write_text("", encoding="utf-8")
 
     grouped: dict[str, list[dict[str, Any]]] = {}
     merge_base_dir: Path | None = None
@@ -189,7 +186,8 @@ def build_static_registry(
             if isinstance(recs, list):
                 grouped[str(pkg_name)] = [dict(r) for r in recs if isinstance(r, dict)]
 
-    # Copy local relative artifacts referenced by merged releases when writing to a different --out directory.
+    # Validate merged relative artifacts exist BEFORE mutating anything on disk.
+    pending_copies: list[tuple[Path, Path]] = []
     if merge_base_dir is not None and merge_base_dir != out:
         for recs in grouped.values():
             for rec in recs:
@@ -206,13 +204,14 @@ def build_static_registry(
                         f"merged release {rec.get('name')}@{rec.get('version')} references missing artifact {src_art}"
                     )
                 if not dst_art.is_file():
-                    dst_art.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src_art, dst_art)
+                    pending_copies.append((src_art, dst_art))
 
     now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    written_artifacts: list[Path] = []
     ext_base = artifact_base_url.strip().rstrip("/")
 
+    # Pack and check ALL immutability constraints in memory BEFORE writing any files to disk,
+    # so an in-place `--merge-index` conflict never corrupts an existing immutable tarball!
+    pending_writes: list[tuple[Path, bytes]] = []
     discovered = discover_variants(package_roots)
     for pkg_name in sorted(discovered):
         for pkg in discovered[pkg_name]:
@@ -220,23 +219,28 @@ def build_static_registry(
             variant_key = make_variant_key(packed_pkg.compat.archs, packed_pkg.compat.cuda)
             filename = f"{packed_pkg.name}-{packed_pkg.version}-{variant_key}.tar.gz"
             if ext_base:
-                assets_dir = out / "release-assets"
-                assets_dir.mkdir(parents=True, exist_ok=True)
-                artifact_file = assets_dir / filename
+                artifact_file = out / "release-assets" / filename
                 artifact_path_value = f"{ext_base}/{filename}"
             else:
-                rel_dir = v1_dir / "artifacts" / packed_pkg.name / packed_pkg.version
-                rel_dir.mkdir(parents=True, exist_ok=True)
-                artifact_file = rel_dir / filename
+                artifact_file = v1_dir / "artifacts" / packed_pkg.name / packed_pkg.version / filename
                 artifact_path_value = f"/v1/artifacts/{packed_pkg.name}/{packed_pkg.version}/{filename}"
-            artifact_file.write_bytes(tar_bytes)
-            written_artifacts.append(artifact_file)
 
             git_repo, git_branch, git_commit = _detect_git_provenance(packed_pkg.root)
             manifest_dict = serialize_manifest(packed_pkg)
-            content_digest = hashlib.sha256(
-                json.dumps(manifest_dict, sort_keys=True).encode("utf-8") + tar_bytes
-            ).hexdigest()
+            content_digest = packed_pkg.content_digest()
+
+            bucket = grouped.setdefault(packed_pkg.name, [])
+            for prev in bucket:
+                if prev.get("version") == packed_pkg.version and prev.get("variant_key") == variant_key:
+                    prev_dig = str(prev.get("content_digest") or "")
+                    prev_sha = str(prev.get("sha256") or "")
+                    # Match either canonical content_digest (16-char) or tarball sha256.
+                    if prev_dig and prev_dig != content_digest and (not prev_sha or prev_sha != sha256):
+                        raise ValueError(
+                            f"immutable release conflict for {packed_pkg.name}@{packed_pkg.version} "
+                            f"[{variant_key}]: existing digest {prev_dig[:12]} != new {content_digest[:12]} "
+                            "(bump version before rebuilding with --merge-index)"
+                        )
 
             record: dict[str, Any] = {
                 "name": packed_pkg.name,
@@ -259,23 +263,25 @@ def build_static_registry(
                 "yanked": False,
                 "yank_reason": "",
             }
-
-            bucket = grouped.setdefault(packed_pkg.name, [])
-            for prev in bucket:
-                if prev.get("version") == packed_pkg.version and prev.get("variant_key") == variant_key:
-                    prev_dig = str(prev.get("content_digest") or "")
-                    if prev_dig and prev_dig != content_digest:
-                        raise ValueError(
-                            f"immutable release conflict for {packed_pkg.name}@{packed_pkg.version} "
-                            f"[{variant_key}]: existing digest {prev_dig[:12]} != new {content_digest[:12]} "
-                            "(bump version before rebuilding with --merge-index)"
-                        )
             bucket[:] = [
                 r
                 for r in bucket
                 if not (r.get("version") == packed_pkg.version and r.get("variant_key") == variant_key)
             ]
             bucket.append(record)
+            pending_writes.append((artifact_file, tar_bytes))
+
+    # All checks passed: now materialize output directory, merged artifacts, tarballs, and indices.
+    v1_dir.mkdir(parents=True, exist_ok=True)
+    (out / ".nojekyll").write_text("", encoding="utf-8")
+    for src_art, dst_art in pending_copies:
+        dst_art.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_art, dst_art)
+    written_artifacts: list[Path] = []
+    for artifact_file, tar_bytes in pending_writes:
+        artifact_file.parent.mkdir(parents=True, exist_ok=True)
+        artifact_file.write_bytes(tar_bytes)
+        written_artifacts.append(artifact_file)
 
     sorted_packages: dict[str, list[dict[str, Any]]] = {}
     for pkg_name in sorted(grouped):

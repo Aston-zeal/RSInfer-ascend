@@ -141,13 +141,14 @@ def _registry_variants(
     *,
     workspace: Path | None = None,
     direct_pkgs: Sequence[PackageManifest] = (),
+    exclude_workspace_names: frozenset[str] = frozenset(),
 ) -> dict[str, tuple[PackageManifest, ...]]:
     """Build multi-variant registry in priority order:
 
     1. Direct local package paths passed on the command line (exclusively pinned for those package names
        so an incompatible local build fails loudly instead of silently falling back to a built-in copy)
     2. Explicit ``--registry`` directories or HTTP registry URLs
-    3. Already-locked packages in ``workspace`` (preserves adapted/self-contained copy builds)
+    3. Already-locked packages in ``workspace`` (excluding names being explicitly upgraded/re-pinned online)
     4. Configured registries (``RSINFER_REGISTRY`` / ``~/.config/rsinfer/config.toml``) and ``RSINFER_PKG_PATH``
     5. Built-in ``<repo_root>/packages`` (unless ``--no-builtin``)
     """
@@ -204,6 +205,8 @@ def _registry_variants(
     if workspace is not None:
         try:
             for pkg in locked_package_manifests(workspace).values():
+                if not offline and pkg.name in exclude_workspace_names:
+                    continue
                 _add(pkg)
         except WorkspaceError:
             pass
@@ -383,10 +386,15 @@ def register_pkg_subparser(sub: argparse._SubParsersAction[argparse.ArgumentPars
 
     # serve-registry
     p_srv = pkg_sub.add_parser("serve-registry", help="Start an HTTP Package Registry server")
-    p_srv.add_argument("--host", default="0.0.0.0")
+    p_srv.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     p_srv.add_argument("--port", type=int, default=8900)
     p_srv.add_argument("--data-dir", type=Path, required=True)
     p_srv.add_argument("--public-url", default="")
+    p_srv.add_argument(
+        "--auth-token",
+        default="",
+        help="Optional Bearer token required for POST /v1/publish and /yank (or set RSINFER_REGISTRY_TOKEN)",
+    )
     p_srv.set_defaults(func=cmd_serve_registry)
 
     # build-static
@@ -846,13 +854,22 @@ def cmd_resolve(args: argparse.Namespace, repo_root: Path) -> int:
         lock_prev = read_lockfile(args.workspace) if args.workspace is not None else None
         profile = _effective_profile(args, lock_prev)
         req_names, direct_pkgs = _split_package_specs(args.packages)
-        reg = _registry_variants(repo_root, args, workspace=args.workspace, direct_pkgs=direct_pkgs)
+        req_pkg_names = frozenset(parse_requirement(s)[0] for s in req_names if s.strip())
+        reg = _registry_variants(
+            repo_root,
+            args,
+            workspace=args.workspace,
+            direct_pkgs=direct_pkgs,
+            exclude_workspace_names=req_pkg_names,
+        )
     except (RegistryError, WorkspaceError, ValueError) as exc:
         return _emit_error(str(exc), as_json=args.json)
-    existing: tuple[str, ...] = lock_prev.requested if lock_prev is not None else ()
+    raw_existing: tuple[str, ...] = lock_prev.requested if lock_prev is not None else ()
+    existing = tuple(s for s in raw_existing if parse_requirement(s)[0] not in req_pkg_names)
     allow_multi = bool(args.allow_multiple_models) or bool(lock_prev and lock_prev.allow_multiple_models)
     no_builtin = bool(getattr(args, "no_builtin", False))
     offline = bool(getattr(args, "offline", False))
+    has_regs = bool(getattr(args, "registry", ()) or configured_registries() or direct_pkgs)
     res = resolve_packages(
         req_names,
         reg,
@@ -861,6 +878,7 @@ def cmd_resolve(args: argparse.Namespace, repo_root: Path) -> int:
         include_recommends=not args.no_recommends,
         allow_multiple_models=allow_multi,
         allow_prerelease=bool(getattr(args, "pre", False)),
+        has_registries=has_regs,
     )
     payload = _resolve_payload(
         res,
@@ -946,13 +964,22 @@ def _cmd_install_locked(args: argparse.Namespace, repo_root: Path) -> int:
     profile = _effective_profile(args, lock_prev)
     try:
         req_names, direct_pkgs = _split_package_specs(args.packages)
-        reg = _registry_variants(repo_root, args, workspace=source_ws, direct_pkgs=direct_pkgs)
+        req_pkg_names = frozenset(parse_requirement(s)[0] for s in req_names if s.strip())
+        reg = _registry_variants(
+            repo_root,
+            args,
+            workspace=source_ws,
+            direct_pkgs=direct_pkgs,
+            exclude_workspace_names=req_pkg_names,
+        )
     except (RegistryError, ValueError) as exc:
         return _emit_error(str(exc), as_json=args.json)
-    existing = lock_prev.requested if lock_prev is not None else ()
+    raw_existing = lock_prev.requested if lock_prev is not None else ()
+    existing = tuple(s for s in raw_existing if parse_requirement(s)[0] not in req_pkg_names)
     allow_multi = bool(args.allow_multiple_models) or bool(lock_prev and lock_prev.allow_multiple_models)
     no_builtin = bool(getattr(args, "no_builtin", False))
     offline = bool(getattr(args, "offline", False))
+    has_regs = bool(getattr(args, "registry", ()) or configured_registries() or direct_pkgs)
     res = resolve_packages(
         req_names,
         reg,
@@ -961,6 +988,7 @@ def _cmd_install_locked(args: argparse.Namespace, repo_root: Path) -> int:
         include_recommends=not args.no_recommends,
         allow_multiple_models=allow_multi,
         allow_prerelease=bool(getattr(args, "pre", False)),
+        has_registries=has_regs,
     )
     if not res.ok:
         if args.json:
@@ -1157,21 +1185,32 @@ def _cmd_remove_locked(args: argparse.Namespace, repo_root: Path) -> int:
             return _emit_error("; ".join(res.errors), as_json=args.json)
         still_required = [n for n in to_remove if any(p.name == n for p in res.packages)]
         if still_required:
-            # Find remaining packages that still pull in each blocked target.
+            # Find remaining packages that still pull in each blocked target (distinguishing hard requires vs recommends).
             reasons: list[str] = []
             for target in still_required:
                 target_pkg = next(p for p in res.packages if p.name == target)
                 target_caps = set(target_pkg.provides.capabilities)
-                dependents: list[str] = []
+                req_dependents: list[str] = []
+                rec_dependents: list[str] = []
                 for p in res.packages:
                     if p.name == target:
                         continue
-                    req_names = {parse_requirement(r)[0] for r in p.requires.packages}
-                    if target in req_names or target_caps.intersection(p.requires.capabilities):
-                        dependents.append(p.name)
-                if not dependents:
-                    dependents = sorted(parse_requirement(r)[0] for r in remaining_req)
-                reasons.append(f"cannot remove {target!r}: still required by {', '.join(sorted(set(dependents)))}")
+                    req_names_p = {parse_requirement(r)[0] for r in p.requires.packages}
+                    rec_names_p = {parse_requirement(r)[0] for r in p.recommends.packages}
+                    if target in req_names_p or target_caps.intersection(p.requires.capabilities):
+                        req_dependents.append(p.name)
+                    elif target in rec_names_p:
+                        rec_dependents.append(p.name)
+                if req_dependents:
+                    reasons.append(f"cannot remove {target!r}: still required by {', '.join(sorted(set(req_dependents)))}")
+                elif rec_dependents:
+                    reasons.append(
+                        f"cannot remove {target!r}: recommended by {', '.join(sorted(set(rec_dependents)))} "
+                        "(pass --no-recommends to remove recommended packages)"
+                    )
+                else:
+                    fallback_deps = sorted(parse_requirement(r)[0] for r in remaining_req)
+                    reasons.append(f"cannot remove {target!r}: still required by {', '.join(fallback_deps)}")
             return _emit_error("; ".join(reasons), as_json=args.json)
         offline = bool(getattr(args, "offline", False))
         try:
@@ -1366,13 +1405,21 @@ def cmd_adapt(args: argparse.Namespace, repo_root: Path) -> int:
     variants = reg.get(req_name)
     if not variants:
         return _emit_error(f"unknown package {args.package!r}", as_json=args.json)
-    pkg = variants[0]
     if req_ver:
         from .versioning import version_matches
 
-        matched = [v for v in variants if version_matches(v.version, req_ver)]
-        if matched:
-            pkg = matched[0]
+        matched = tuple(v for v in variants if version_matches(v.version, req_ver))
+        if not matched:
+            avail = ", ".join(sorted({v.version for v in variants}))
+            return _emit_error(
+                f"no variant of {req_name!r} matches version {req_ver!r} (available: {avail})",
+                as_json=args.json,
+            )
+        candidates = matched
+    else:
+        candidates = variants
+    chosen, _ = _select_variant(candidates, profile, version=req_ver, allow_prerelease=True)
+    pkg = chosen if chosen is not None else candidates[0]
     try:
         pkg = materialize_package(pkg, offline=bool(getattr(args, "offline", False)))
     except (RegistryError, ValueError) as exc:
@@ -1720,7 +1767,15 @@ def cmd_build_static(args: argparse.Namespace) -> int:
 
 
 def cmd_serve_registry(args: argparse.Namespace) -> int:
-    srv = RegistryServer(args.host, args.port, args.data_dir, public_url=args.public_url)
+    token = str(getattr(args, "auth_token", "") or "").strip() or os.environ.get("RSINFER_REGISTRY_TOKEN", "").strip()
+    if args.host not in ("127.0.0.1", "localhost", "::1") and not token:
+        print(
+            f"warning: serving unauthenticated write endpoints on {args.host}:{args.port}; "
+            "pass --auth-token or set RSINFER_REGISTRY_TOKEN for non-loopback deployments",
+            file=sys.stderr,
+            flush=True,
+        )
+    srv = RegistryServer(args.host, args.port, args.data_dir, public_url=args.public_url, auth_token=token)
     print(
         f"RSInfer Package Registry listening on http://{args.host}:{srv.port} (data={args.data_dir.resolve()})",
         flush=True,

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 from . import RSINFER_CORE_VERSION
 from .manifest import PackageManifest
+from .versioning import version_matches as _pep440_version_matches
 
 KNOWN_RUNTIMES = (
     "triton",
@@ -54,36 +55,13 @@ class CompatCheck:
     """1.0 = exact match; 0.0..0.99 = near-match similarity for Tier-2 Agent porting."""
 
 
-def _parse_version(text: str) -> tuple[int, ...]:
-    nums = [int(x) for x in re.findall(r"\d+", text)]
-    return tuple(nums[:3]) if nums else (0, 0, 0)
-
-
 def _version_matches(version: str, spec: str) -> bool:
     if not spec.strip():
         return True
-    cur = _parse_version(version)
-    for part in spec.split(","):
-        clause = part.strip()
-        if not clause:
-            continue
-        m = re.match(r"^(>=|<=|!=|==|>|<)\s*(.+)$", clause)
-        if not m:
-            continue
-        op, rhs = m.group(1), _parse_version(m.group(2))
-        if op == ">=" and not (cur >= rhs):
-            return False
-        if op == "<=" and not (cur <= rhs):
-            return False
-        if op == ">" and not (cur > rhs):
-            return False
-        if op == "<" and not (cur < rhs):
-            return False
-        if op == "==" and not (cur == rhs):
-            return False
-        if op == "!=" and not (cur != rhs):
-            return False
-    return True
+    try:
+        return _pep440_version_matches(version, spec)
+    except ValueError:
+        return False
 
 
 def _arch_distance(target_arch: str, supported: Sequence[str]) -> float:

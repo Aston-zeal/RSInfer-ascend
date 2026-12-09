@@ -23,7 +23,7 @@
 | `$A pkg status -w ./ws` | 对比当前工作区与安装快照，列出每个已安装包的新增/修改/删除文件 |
 | `$A pkg export <包名> -w ./ws -o <目录> [--version V]` | 将工作区里对某包的 RSI 修改打包导出为可发布的源码包目录 |
 | `$A pkg sync -w ./ws [--force-overwrite]` | 按 `rsinfer.lock.toml` 重新同步工作区（加 `--force-overwrite` 丢弃本地修改恢复锁版本） |
-| `$A pkg adapt <包> --target-arch <arch> --out <目录>` | 为目标硬件脚手架化跨硬件适配包与验证命令 |
+| `$A pkg adapt <包> --device cuda --arch <arch> --out <目录>` | 为目标硬件脚手架化跨硬件适配包与验证命令 |
 | `$A pkg build-static <packages_dir> --out <dir> --public-url <url>` | 生成或增量合并（`--merge-index`）静态包仓库（适用于 GitHub Pages / Releases） |
 | `$A pkg serve-registry` / `publish` / `yank` | 启动可变 HTTP 包仓库、发布包版本、撤回或撤销撤回（`--undo`） |
 
@@ -48,13 +48,15 @@
 ```sh
 uv sync --python 3.12 --extra gpu --extra frontend      # 没有 GPU 的机器用 --extra cpu
 
-$A serve /path/to/Qwen3.8-27B --detach                  # 真权重（SM100，完整模型）
-$A serve /path/to/Qwen3.8-27B --layers 8 --dummy        # 只要前 8 层，dummy 权重
+$A pkg config set-registry https://open-agent-infra.github.io/rsinfer-packages
+$A pkg install qwen38 -w ./ws --mode copy
+$A serve /path/to/Qwen3.8-27B --workspace ./ws --detach # 真权重（SM100，完整模型）
+$A serve /path/to/Qwen3.8-27B --workspace ./ws --layers 8 --dummy  # 只要前 8 层，dummy 权重
 $A status
 $A chat "你好"
 $A complete "The capital of France is"
-$A control apply --source . --dry-run                   # 改了工作区：看计划
-$A control apply --source . --intent "为什么改"
+$A control apply --source ./ws --dry-run                # 改了工作区：看计划
+$A control apply --source ./ws --intent "为什么改"
 $A stop
 ```
 
