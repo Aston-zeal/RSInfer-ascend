@@ -305,11 +305,22 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
     recipe_entry = recipe_for(cfg, workspace=recipe_ws)
     recipe = recipe_entry.module
     requested_pkgs = [recipe_entry.package_name]
+    if args.hicache_size > 0:
+        requested_pkgs.append("hicache")
     source = _ensure_source_workspace(args, requested_packages=requested_pkgs, run=run, device=args.device)
     args.source = source
     _add_package_units_to_sys_path(source)
     args.page_size = args.page_size or recipe.PAGE_SIZE
     workers = worker_units(source, recipe)
+    has_host_cache = any(str(u) == "state.host_cache" for u in workers)
+    if args.hicache_size > 0 and not has_host_cache:
+        raise SystemExit(
+            "--hicache-size requires the 'hicache' package (unit state.host_cache); "
+            "install it with `rsinfer pkg install hicache --workspace <ws>`"
+        )
+    hicache_cfg = hicache_config(args)
+    if not has_host_cache and not hicache_cfg.get("hicache.mooncake_master"):
+        hicache_cfg.pop("hicache.mooncake_master", None)
     if args.layers:
         cfg = cut(cfg, args.layers)
     weights = "" if args.dummy else str((args.weights or model).resolve())
@@ -344,7 +355,7 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
         "sched.token_budget": args.token_budget, "sched.overlap": args.overlap,
         "alloc.radix_cache": not args.disable_radix_cache,
         # the prefix cache's host and shared tiers
-        **hicache_config(args),
+        **hicache_cfg,
         # speculation (doc/specs/mtp.md), SGLang's flags
         "spec.algorithm": SPEC_ALGORITHMS[args.speculative_algorithm.upper()] if args.speculative_algorithm else "",
         "spec.num_steps": args.speculative_num_steps, "spec.eagle_topk": args.speculative_eagle_topk,

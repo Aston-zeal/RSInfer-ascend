@@ -5,7 +5,7 @@ description: Use when developing, installing, verifying, or publishing modular R
 
 # RSInfer Package System
 
-RSInfer keeps the core engine (`engine/`) domain-agnostic and ships models, kernels, states, layers, scheduling policies, and features (such as `hicache` and `pd-disagg`) as modular packages.
+RSInfer keeps the core engine (`engine/`) domain-agnostic and ships models, kernels, states, layers, scheduling policies, and features (such as `hicache`) as modular packages.
 
 ## Quick Start: Bare Core + Package Install
 
@@ -22,7 +22,7 @@ deploy/bin/rsinfer pkg search qwen
 deploy/bin/rsinfer pkg list
 
 # 3. Install a model and optional features into a workspace
-deploy/bin/rsinfer pkg install qwen38 hicache pd-disagg -w ./ws
+deploy/bin/rsinfer pkg install qwen38 hicache -w ./ws
 
 # Multi-model workspace (opt-in when installing more than one model@1 package)
 deploy/bin/rsinfer pkg install qwen38 ds1017 -w ./ws --allow-multiple-models

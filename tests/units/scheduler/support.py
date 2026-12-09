@@ -61,9 +61,9 @@ PAGES = {"kv.paged": PAGE, "gdn.slots": 0}
 CAPACITY = {"kv.paged": 64, "gdn.slots": 8}
 UNITS = ("sched/reqs", "core/state/alloc", "core/sched")
 FIXTURE_POLICY_UNITS = ("order", "compose")
-READ = ("worker/batch", "core/state/holder", "executors/pytorch", "state/host_cache")
+READ = ("worker/batch", "core/state/holder", "executors/pytorch")
 """The core worker units whose keys the scheduler host's units read (``batch.max_rows``,
-``batch.max_context_len``, ``holder.sleep``, ``hicache.*``); not loaded."""
+``batch.max_context_len``, ``holder.sleep``); not loaded."""
 
 
 class Directory:

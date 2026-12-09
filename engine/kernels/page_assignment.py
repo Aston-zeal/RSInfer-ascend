@@ -1,5 +1,5 @@
 """Expand a batch of physical page IDs directly into the persistent request-to-token table."""
-# pyright: reportMissingImports=false, reportUntypedFunctionDecorator=false
+# pyright: reportMissingImports=false, reportUntypedFunctionDecorator=false, reportArgumentType=false
 from __future__ import annotations
 
 import torch

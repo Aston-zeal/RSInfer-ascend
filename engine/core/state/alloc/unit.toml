@@ -15,8 +15,7 @@ optional = ["proc.streams@1"]
 drain_on_reload = true
 
 [reads]
-config = ["spec.algorithm", "spec.num_draft_tokens", "sched.domains", "sched.workers",
-          "hicache.capacity_bytes", "hicache.storage", "hicache.namespace"]
+config = ["spec.algorithm", "spec.num_draft_tokens", "sched.domains", "sched.workers"]
 
 [config]
 "state.kv.page_size" = { type = "int", default = 16, binding = "startup", doc = "Tokens per KV page (SGLang's page_size)" }
@@ -25,6 +24,9 @@ config = ["spec.algorithm", "spec.num_draft_tokens", "sched.domains", "sched.wor
 "alloc.mamba_track_interval" = { type = "int", default = 256, binding = "startup", doc = "SGLang's --mamba-track-interval: a decoding request keeps its slot state for the prefix cache every this many tokens (rounded to the checkpoint grid)." }
 "alloc.mamba_max_states_per_path" = { type = "int", default = -1, binding = "startup", doc = "SGLang's --mamba-max-states-per-path: slot states the prefix cache keeps on one path from the root; -1, no limit." }
 "alloc.prefix_replay_tokens" = { type = "int", default = 1, binding = "startup", doc = "Leave at least this many prompt tokens to compute after a cache hit. DS1017 bounded replay needs its full retained suffix." }
+"hicache.capacity_bytes" = { type = "int", default = 0, binding = "startup", doc = "Host memory of each worker's prefix cache tier below the GPU (L2), for KV pages and slot states; 0 turns the hierarchical cache off. SGLang's --hicache-size." }
+"hicache.namespace" = { type = "str", default = "rsinfer", binding = "startup", doc = "Page hashes and shared-store keys are in this namespace: engines share cached pages only within one (and only for the same weights and state layout)." }
+"hicache.storage" = { type = "str", default = "", binding = "startup", doc = "The shared tier below host memory (L3): \"\" none, or \"mooncake\" (Mooncake Store). SGLang's --hicache-storage-backend." }
 "hicache.min_restore_tokens" = { type = "int", default = 64, binding = "startup", doc = "Bring a checkpoint up from host memory or the shared store only if it is at least this many tokens longer than what the GPU cache holds." }
 "hicache.restore_timeout_s" = { type = "float", default = 5.0, binding = "startup", doc = "How long a waiting request waits for its prefix from host memory or the shared store before it computes its prompt instead (the transfer goes on)." }
 "hicache.probe_timeout_s" = { type = "float", default = 1.0, binding = "startup", doc = "How long a waiting request waits for the shared store to say which of its prefixes it has." }

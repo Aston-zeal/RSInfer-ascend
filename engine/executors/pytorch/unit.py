@@ -440,8 +440,9 @@ class Unit:
             if eager_idle is not None and (replay_idle is None or not replay_idle()):
                 eager_idle()
 
-        cache = cast(HostCache, ctx.use("state.host_cache@1"))
+        cache = cast(HostCache | None, ctx.get("state.host_cache@1"))
         executor = PyTorchExecutor(ctx.platform, batch, plans, sampler, stores, spec,
                                    idle if eager_idle is not None else None, getattr(model, "stepped", None), cache)
-        ctx.effect(lambda: cache.attach_stores(stores, model.assembly.states, executor.synchronize), label="host cache")
+        if cache is not None:
+            ctx.effect(lambda: cache.attach_stores(stores, model.assembly.states, executor.synchronize), label="host cache")
         ctx.provide("executor@1", executor)
