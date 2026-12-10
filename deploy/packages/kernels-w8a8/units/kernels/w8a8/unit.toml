@@ -13,3 +13,5 @@ services = ["kernels.catalog@1"]
 "w8a8.p71_library" = { type = "str", default = "", binding = "startup", doc = "Experimental P71 shared library for NPU workers with W8A8 2560/640 expert projections." }
 
 "w8a8.cpu_p71_replay" = { type = "bool", default = false, binding = "startup", doc = "Replay P71 tile arithmetic on a CPU worker." }
+
+"w8a8.p71_mode" = { type = "str", default = "auto", binding = "startup", doc = "Select auto (legacy behavior), baseline, or p71. A control apply reloads the kernel unit at the update barrier." }

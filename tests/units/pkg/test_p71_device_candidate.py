@@ -44,7 +44,7 @@ def test_native_catalog_requires_real_dispatch(tmp_path):
                           register=lambda name, item: catalog.register(item))
     library = tmp_path / "candidate.so"
     library.touch()
-    config = {"w8a8.cpu_p71_replay": False, "w8a8.p71_library": str(library), "w8a8.offload_gemm": False}
+    config = {"w8a8.p71_mode": "auto", "w8a8.cpu_p71_replay": False, "w8a8.p71_library": str(library), "w8a8.offload_gemm": False}
     with patch.object(torch.ops, "load_library") as load, patch.object(
         torch._C, "_dispatch_has_kernel_for_dispatch_key", return_value=True
     ) as dispatch:
@@ -57,3 +57,23 @@ def test_native_catalog_requires_real_dispatch(tmp_path):
         ctx.register = lambda *_: None
         with pytest.raises(RuntimeError, match="PrivateUse1"):
             unit.Unit(ctx, config)
+
+
+def test_preloaded_library_can_switch_without_loading_again(tmp_path):
+    library = str(tmp_path / "candidate.so")
+    Path(library).touch()
+    catalog = KernelCatalog(["npu"])
+    undos = []
+    ctx = SimpleNamespace(platform=SimpleNamespace(devices=lambda: [SimpleNamespace(capabilities=["npu"])]),
+                          register=lambda _, item: undos.append(catalog.register(item)))
+    config = {"w8a8.cpu_p71_replay": False, "w8a8.p71_library": library, "w8a8.offload_gemm": False}
+    with patch.object(torch.ops, "loaded_libraries", {library}), patch.object(torch.ops, "load_library") as load, \
+            patch.object(torch._C, "_dispatch_has_kernel_for_dispatch_key", return_value=True):
+        for mode, expected in (("baseline", "native_experts"), ("p71", "p71_gate_up"), ("baseline", "native_experts")):
+            unit.Unit(ctx, {**config, "w8a8.p71_mode": mode})
+            assert catalog.select("moe.w8a8_experts@1", {}).solution == "ascend." + expected
+            while undos:
+                undos.pop()()
+        load.assert_not_called()
+    with pytest.raises(ValueError, match="requires a P71 library"):
+        unit.Unit(ctx, {**config, "w8a8.p71_mode": "p71", "w8a8.p71_library": ""})

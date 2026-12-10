@@ -66,3 +66,7 @@ jobs:
           uv run python deploy/rsinfer.py pkg install qwen38 ./deploy/packages/kernels-w8a8 --registry upstream-packages/packages --device npu --mode copy --offline --no-recommends -w "$RUNNER_TEMP/qwen-ws"
       - name: Check full-model logits, caches and HTTP serving on CPU
         run: uv run python doc/evaluations/qwen_eager_acceptance.py "$RUNNER_TEMP/qwen-ws" "$RUNNER_TEMP/qwen-result" --http-port 18880 --ep-pair
+
+      - name: Switch P71 on a resident Qwen worker and restore baseline
+        run: |
+          PYTHONPATH=engine uv run python doc/evaluations/qwen_w8a8_ab.py tests/units/pkg/p71_replay_fixture.json "$RUNNER_TEMP/p71-cycle.json" --model-units upstream-packages/packages/models/qwen38/units --pattern balanced --live-cycle

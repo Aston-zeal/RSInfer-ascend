@@ -109,3 +109,23 @@ python doc/evaluations/ascend_knowledge.py --read grouped-matmul --checkout "$OP
 ```
 
 W8A8 回放把命中条目和索引 SHA256 写入 result.json。P71 生成器会把这轮的来源 ID、固定链接和 blob 写入 source_manifest.json，便于复查候选依据。检索排序按匹配术语数量；算子适用性、性能收益和精度仍由实验判定。更新资料时同步核对提交、文档内容和适用范围，再更新摘要。
+
+### 常驻 eager worker 上切换 P71
+
+先用同一个 worker 和一份常驻权重运行基线、候选、恢复基线三个 decode 步。报告列出每一步真正执行的 solution、误差和本地单元重载耗时。恢复后的 CPU 结果逐元素与首次基线相等。设备端运行需要已为当前 CANN / torch_npu 编译的 P71 库。
+
+```sh
+PYTHONPATH=engine python doc/evaluations/qwen_w8a8_ab.py tests/units/pkg/p71_replay_fixture.json cycle.json \
+  --model-units "$PKGS/packages/models/qwen38/units" --pattern balanced --live-cycle \
+  --device npu --p71-library /absolute/path/to/candidate.so
+```
+
+启动安装了本版本算子包的 eager 服务时，附加 `--set w8a8.p71_library=/absolute/path/to/candidate.so --set w8a8.p71_mode=baseline`。各 NPU worker 在开始服务前加载同一不可变库并核对设备端注册。运行中通过现有控制面的更新屏障切换：
+
+```sh
+./deploy/bin/rsinfer control apply --config '{"w8a8.p71_mode":"p71"}' --dry-run
+./deploy/bin/rsinfer control apply --config '{"w8a8.p71_mode":"p71"}' --intent "trial P71"
+./deploy/bin/rsinfer control apply --config '{"w8a8.p71_mode":"baseline"}' --intent "restore native W8A8"
+```
+
+先核对 dry-run 的参与进程和重载范围，确认目标拓扑无需重启。切换针对同一个预加载二进制和 P71 支持的专家尺寸。新二进制仍需新进程；使用不同文件名保留可追溯性。多 rank 的请求停顿需在目标拓扑下以外部请求实测，回放里的 `local_reload_ms` 只计量单 worker 的 runtime reload。

@@ -137,25 +137,34 @@ class Unit:
         ref_shared = "reference.w8a8_shared"
         register(Definition(shared, "Single sigmoid-gated W8A8 shared expert", ref_shared, Tolerance(1e-6, 1e-6)))
         register(Implementation(Solution(ref_shared, shared, __name__ + ":routed_experts"), routed_experts))
-        if config["w8a8.cpu_p71_replay"]:
+        mode = config["w8a8.p71_mode"]
+        if mode not in ("auto", "baseline", "p71"):
+            raise ValueError(f"unknown w8a8.p71_mode: {mode}")
+        npu = any("npu" in dev.capabilities for dev in ctx.platform.devices())
+        cpu_candidate = config["w8a8.cpu_p71_replay"]
+        path = config["w8a8.p71_library"]
+        if mode == "p71" and not (path if npu else cpu_candidate):
+            raise ValueError("p71 mode requires a P71 library on NPU or cpu_p71_replay on CPU")
+        if cpu_candidate and mode != "baseline":
             register(Implementation(Solution("cpu.p71_tiles", name, __name__ + ":cpu_p71_experts",
                                              requires=["cpu"]), cpu_p71_experts))
         if config["w8a8.offload_gemm"]:
             register(Implementation(Solution("ascend.w8a8_experts", name, __name__ + ":offloaded_experts",
                                              requires=["cpu"]), offloaded_experts))
-        if any("npu" in dev.capabilities for dev in ctx.platform.devices()):
+        if npu:
             register(Implementation(Solution("ascend.native_shared", shared, __name__ + ":native_experts",
                                              requires=["npu"]), native_experts))
-            path = config["w8a8.p71_library"]
             if path:
                 library = str(Path(path).resolve(strict=True))
                 if (hasattr(torch.ops.rsinfer_ascend, "p71_gate_up")
                         and library not in torch.ops.loaded_libraries):
                     raise RuntimeError("a P71 operator is already registered; start a new worker for a new library")
-                torch.ops.load_library(library)
+                if library not in torch.ops.loaded_libraries:
+                    torch.ops.load_library(library)
                 if not torch._C._dispatch_has_kernel_for_dispatch_key(
                         "rsinfer_ascend::p71_gate_up", "PrivateUse1"):
                     raise RuntimeError("P71 library lacks a PrivateUse1 kernel")
+            if path and mode != "baseline":
                 register(Implementation(Solution("ascend.p71_gate_up", name, __name__ + ":p71_experts",
                                                  requires=["npu"]), p71_experts))
             else:

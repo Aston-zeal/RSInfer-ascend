@@ -88,6 +88,7 @@ def main():
                         help="renormalize the selected expert probabilities")
     parser.add_argument("--device", choices=["cpu", "npu"], default="cpu")
     parser.add_argument("--p71-library", type=Path)
+    parser.add_argument("--live-cycle", action="store_true", help="Run baseline, P71 and restored baseline on one resident worker")
     args = parser.parse_args()
     npu = args.device == "npu"
     if npu != bool(args.p71_library):
@@ -105,11 +106,15 @@ def main():
                   "checkpoint_sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
                   "top_k": args.top_k, "normalize": args.normalize,
                   "device": args.device, "pattern": args.pattern, "shape": list(hidden.shape), "arms": {}}
-        for arm in ("baseline", "candidate"):
+        tokens = {"tokens": list(range(len(hidden)))}
+        cycle = replay(tokens, args.device, native_npu=npu, p71_library=args.p71_library,
+                       cpu_p71=not npu, inputs=inputs, model_unit=HERE / "qwen_w8a8_layer",
+                       live_cycle=True) if args.live_cycle else None
+        for arm in (cycle if cycle else ("baseline", "candidate")):
             candidate = arm == "candidate"
             solution = (("ascend.p71_gate_up" if candidate else "ascend.native_experts") if npu else
                         ("cpu.p71_tiles" if candidate else "reference.w8a8_experts"))
-            result = replay({"tokens": list(range(len(hidden)))}, args.device, expected_solution=solution,
+            result = cycle[arm] if cycle else replay(tokens, args.device, expected_solution=solution,
                             p71_library=args.p71_library if candidate else None, native_npu=npu,
                             cpu_p71=candidate and not npu, inputs=inputs, model_unit=HERE / "qwen_w8a8_layer")
             observed = torch.tensor(result.pop("outputs"))
@@ -119,7 +124,9 @@ def main():
             assert result["tokens_per_expert"] == ids.flatten().bincount(minlength=2).tolist()
             assert result["worker"]["sampled_tokens"] == expected.argmax(-1).tolist()
             report["arms"][arm] = {**result, "max_abs_error": float((observed - expected).abs().max())}
-            if candidate:
+            if arm == "restored":
+                torch.testing.assert_close(observed, baseline, rtol=0, atol=0)
+            elif candidate:
                 torch.testing.assert_close(observed, baseline, rtol=1e-6, atol=1e-6)
                 report["ab_max_abs_error"] = float((observed - baseline).abs().max())
             else:

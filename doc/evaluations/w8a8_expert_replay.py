@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+from time import perf_counter
 from collections import deque
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,7 +21,7 @@ from core.contracts.records import (STEP_PLAN, STEP_RESULT, AddedRow, BatchPlan,
                                     Sampled, StateOps, StepFailure, StepStats)
 from core.ipc.records import RecordBuilder, decode_record, encode_record, read_sections
 from platforms.torch_eager import TorchEagerPlatform
-from unit.runtime import ProcessPlan, UnitRuntime, UnitSpec
+from unit.runtime import ProcessPlan, ReloadPlan, UnitRuntime, UnitSpec
 
 
 HERE = Path(__file__).resolve().parent
@@ -64,12 +65,12 @@ class ObservedGreedySampler:
         return logits.argmax(dim=-1)
 
 
-def step_record(size):
+def step_record(size, epoch=1):
     rows = range(size)
     plan = BatchPlan(Column.of("i32", rows), Column.of("i32", [1] * size),
                      Column.of("i32", [0] * size), Column.of("i64", rows),
                      Column.of("u8", [0] * size), "decode", 0)
-    record = RecordBuilder(STEP_PLAN, 1, 0)
+    record = RecordBuilder(STEP_PLAN, epoch, 0)
     for section in (RowDelta(added=[AddedRow(i, i) for i in rows], full=True), plan, StateOps()):
         record.add(section.SECTION, section)
     return encode_record(record.build())
@@ -105,7 +106,7 @@ def manifest(directory):
 
 @torch.inference_mode()
 def replay(case, backend, units_root=UNITS, expected_solution=None, p71_library=None, *,
-           inputs=fixture_inputs, model_unit=HERE / "w8a8_fixture", cpu_p71=False, native_npu=False):
+           inputs=fixture_inputs, model_unit=HERE / "w8a8_fixture", cpu_p71=False, native_npu=False, live_cycle=False):
     size = len(case["tokens"])
     proc = ProcId("local", "worker", 0)
     if p71_library or native_npu:
@@ -133,37 +134,58 @@ def replay(case, backend, units_root=UNITS, expected_solution=None, p71_library=
             "weights.path": str(checkpoint), "batch.max_rows": size, "batch.max_context_len": 1,
             "plan.cuda_graph": "off", "w8a8.offload_gemm": backend == "npu" and not (p71_library or native_npu),
             **({"w8a8.cpu_p71_replay": True} if cpu_p71 else {}),
+            **({"w8a8.p71_mode": "baseline"} if live_cycle else {}),
             "w8a8.p71_library": str(p71_library.resolve(strict=True)) if p71_library else "",
         })
         plan = ProcessPlan(proc, digest, [UnitSpec(unit) for unit in units], config, str(units_root.resolve()))
         try:
             runtime.load_process_plan(plan).unwrap()
             loop = runtime.lookup("proc.loop@1")
-            with runtime.lookup("kernels.catalog@1").recording() as used:
-                epoch = loop.step()
-                loop.quiesce()
-            results = [r for r in streams.results if (r.schema, r.rank, r.epoch) == (STEP_RESULT, 0, 1)]
-            if epoch != 1 or len(results) != 1:
-                raise RuntimeError("worker failed to complete the expert decode step")
-            for error in (StepFailure, Resync):
-                if error.SECTION in results[0].sections:
-                    failure = read_sections(results[0], {error.SECTION: error}).unwrap()[error.SECTION]
-                    raise RuntimeError(f"worker step {epoch}: {failure.reason}")
-            sections = read_sections(results[0], {Sampled.SECTION: Sampled, StepStats.SECTION: StepStats}).unwrap()
-            sampled = sections[Sampled.SECTION]
-            expected = [max(range(len(row)), key=row.__getitem__) for row in sampler.outputs]
-            if (list(sampled.rows.values()) != list(range(size)) or list(sampled.counts.values()) != [1] * size
-                    or list(sampled.tokens.values()) != expected or sections[StepStats.SECTION].step != epoch):
-                raise RuntimeError("worker result did not match the observed decode step")
-            solution = ("ascend" if backend == "npu" else "reference") + ".w8a8_experts"
-            solution = expected_solution or ("ascend.p71_gate_up" if p71_library else solution)
-            if used != {solution}:
-                raise RuntimeError(f"expected {solution}, worker ran {used}")
-            return {"input_sha256": digest, "gemm_backend": "npu" if p71_library or native_npu else backend, "outputs": sampler.outputs,
-                    "tokens_per_expert": runtime.lookup("model@1").counts,
-                    **getattr(runtime.lookup("model@1"), "evidence", {}),
-                    "worker": {"epoch": epoch, "phase": "decode", "solution": solution,
-                               "sampled_tokens": list(sampled.tokens.values())}}
+
+            def run_step(step, requested):
+                with runtime.lookup("kernels.catalog@1").recording() as used:
+                    epoch = loop.step()
+                    loop.quiesce()
+                results = [r for r in streams.results if (r.schema, r.rank, r.epoch) == (STEP_RESULT, 0, step)]
+                if epoch != step or len(results) != 1:
+                    raise RuntimeError("worker failed to complete the expert decode step")
+                for error in (StepFailure, Resync):
+                    if error.SECTION in results[0].sections:
+                        failure = read_sections(results[0], {error.SECTION: error}).unwrap()[error.SECTION]
+                        raise RuntimeError(f"worker step {epoch}: {failure.reason}")
+                sections = read_sections(results[0], {Sampled.SECTION: Sampled, StepStats.SECTION: StepStats}).unwrap()
+                sampled = sections[Sampled.SECTION]
+                expected = [max(range(len(row)), key=row.__getitem__) for row in sampler.outputs]
+                if (list(sampled.rows.values()) != list(range(size)) or list(sampled.counts.values()) != [1] * size
+                        or list(sampled.tokens.values()) != expected or sections[StepStats.SECTION].step != epoch):
+                    raise RuntimeError("worker result did not match the observed decode step")
+                default_solution = ("ascend" if backend == "npu" else "reference") + ".w8a8_experts"
+                solution = requested or ("ascend.p71_gate_up" if p71_library else default_solution)
+                if used != {solution}:
+                    raise RuntimeError(f"expected {solution}, worker ran {used}")
+                return {"input_sha256": digest, "gemm_backend": "npu" if p71_library or native_npu else backend, "outputs": sampler.outputs,
+                        "tokens_per_expert": runtime.lookup("model@1").counts,
+                        **getattr(runtime.lookup("model@1"), "evidence", {}),
+                        "worker": {"epoch": epoch, "phase": "decode", "solution": solution,
+                                   "sampled_tokens": list(sampled.tokens.values())}}
+
+            if not live_cycle:
+                return run_step(1, expected_solution)
+            baseline = "ascend.native_experts" if native_npu else "reference.w8a8_experts"
+            candidate = "ascend.p71_gate_up" if native_npu else "cpu.p71_tiles"
+            arms = {"baseline": run_step(1, baseline)}
+            reload = ReloadPlan(units_to_reload=[next(u for u in plan.units if u.id == "kernels.w8a8")])
+            for step, mode, arm, solution in ((2, "p71", "candidate", candidate),
+                                              (3, "baseline", "restored", baseline)):
+                start = perf_counter()
+                change = runtime.reload(reload, values={"w8a8.p71_mode": mode}).unwrap()
+                elapsed = (perf_counter() - start) * 1000
+                if change.loaded != ["kernels.w8a8"] or change.unloaded != ["kernels.w8a8"]:
+                    raise RuntimeError(f"unexpected reload scope: {change}")
+                streams.plans.append(step_record(size, step))
+                arms[arm] = run_step(step, solution)
+                arms[arm]["local_reload_ms"] = elapsed
+            return arms
         finally:
             runtime.unload_all().unwrap()
 
