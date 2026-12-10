@@ -274,7 +274,7 @@ def skip_routed(tokens, scales, expert_ids, probabilities, active, weights):
 
 
 def cloud_gdn_decode(mixed_qkv, a, b, A_log, dt_bias, scale, ssm_states, cache_indices,
-                     num_v_heads, head_v_dim, *, catalog):
+                     num_v_heads, head_v_dim, *, catalog, recurrent):
     """Single-token decode for the validated BF16 cloud v2 layouts."""
     batch = mixed_qkv.shape[0]
     nk = num_v_heads // 3
@@ -294,11 +294,10 @@ def cloud_gdn_decode(mixed_qkv, a, b, A_log, dt_bias, scale, ssm_states, cache_i
         return reference(
             mixed_qkv, a, b, A_log, dt_bias, scale, ssm_states, cache_indices, num_v_heads, head_v_dim)
 
-    from cloud_ops_turbo import cloud_recurrent_gated_delta_rule_v2
     g = -A_log.exp() * torch.nn.functional.softplus(a.float() + dt_bias)
     # V2 takes one length per active sequence, including when batch > 1.
     lengths = torch.ones(batch, dtype=torch.int32, device=mixed_qkv.device)
-    out = cloud_recurrent_gated_delta_rule_v2(
+    out = recurrent(
         mixed_qkv.contiguous(), ssm_states, b.sigmoid().contiguous(), lengths,
         cache_indices.to(torch.int32).contiguous(), g.contiguous(), nk, num_v_heads, scale)
     return out.reshape(1, batch, num_v_heads, head_v_dim)
@@ -320,12 +319,12 @@ class Unit:
             raise ValueError(f"unknown w8a8.p71_mode: {mode}")
         npu = any("npu" in dev.capabilities for dev in ctx.platform.devices())
         if npu and config.get("gdn.cloud_v2"):
-            from cloud_ops_turbo import cloud_recurrent_gated_delta_rule_v2
-            if not callable(cloud_recurrent_gated_delta_rule_v2):
+            recurrent = import_module("cloud_ops_turbo").cloud_recurrent_gated_delta_rule_v2
+            if not callable(recurrent):
                 raise RuntimeError("gdn.cloud_v2 requires cloud_recurrent_gated_delta_rule_v2")
             register(Implementation(Solution("ascend.cloud_gdn_v2", "gdn.packed_decode@1",
                                              __name__ + ":cloud_gdn_decode", requires=["npu"]),
-                                    partial(cloud_gdn_decode, catalog=ctx.use("kernels.catalog@1"))))
+                                    partial(cloud_gdn_decode, catalog=ctx.use("kernels.catalog@1"), recurrent=recurrent)))
         cpu_candidate = config["w8a8.cpu_p71_replay"]
         path = config["w8a8.p71_library"]
         if mode == "p71" and not (path if npu else cpu_candidate):
