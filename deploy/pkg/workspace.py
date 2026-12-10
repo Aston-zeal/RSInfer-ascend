@@ -19,7 +19,6 @@ Key safety guarantees:
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -70,6 +69,8 @@ def workspace_lock(workspace: Path) -> Generator[None]:
     (no ``rsinfer.lock.toml`` and no ``engine/``) when releasing, cleans up the empty
     directory and ``.rsinfer.lock`` so failed installs leave no stray artifacts on disk.
     """
+    import fcntl
+
     ws = workspace.resolve()
     with _THREAD_LOCKS_GUARD:
         tlock = _THREAD_LOCKS.setdefault(ws, threading.RLock())

@@ -1,0 +1,59 @@
+"""Compare the P71 tile contract with two independent W8A8 integer projections."""
+import importlib.util
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+
+from core.kernels.unit import KernelCatalog
+
+ROOT = Path(__file__).resolve().parents[3]
+src = ROOT / "deploy/packages/kernels-w8a8/units/kernels/w8a8/unit.py"
+spec = importlib.util.spec_from_file_location("p71_package", src)
+assert spec and spec.loader
+unit = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(unit)
+
+
+@pytest.mark.parametrize("rows", [1, 14, 16, 17])
+def test_p71_pair_contract(rows):
+    g = torch.Generator().manual_seed(71)
+    data = [torch.randint(-128, 128, (n, 2560), dtype=torch.int8, generator=g) for n in (rows, 640, 640)]
+    a, gate, up = data
+    calls = []
+
+    def launch(tile, left, right):
+        calls.append(tuple(tile.shape))
+        # Two simulated AIVs write disjoint column stripes of the same output.
+        stripes = torch.empty((16, 1280), dtype=torch.int32)
+        for lane, weight in enumerate((left, right)):
+            stripes[:, lane * 640:(lane + 1) * 640] = tile.int() @ weight.int().T
+        return stripes
+
+    actual = unit.paired_tiles(a, gate, up, launch)
+    assert calls == [(16, 2560)] * ((rows + 15) // 16)
+    for observed, weight in zip(actual, (gate, up), strict=True):
+        assert torch.equal(observed, a.int() @ weight.int().T)
+
+
+def test_native_catalog_requires_real_dispatch(tmp_path):
+    catalog = KernelCatalog(["npu"])
+    ctx = SimpleNamespace(platform=SimpleNamespace(devices=lambda: [SimpleNamespace(capabilities=["npu"])]),
+                          register=lambda name, item: catalog.register(item))
+    library = tmp_path / "candidate.so"
+    library.touch()
+    config = {"w8a8.cpu_p71_replay": False, "w8a8.p71_library": str(library), "w8a8.offload_gemm": False}
+    with patch.object(torch.ops, "load_library") as load, patch.object(
+        torch._C, "_dispatch_has_kernel_for_dispatch_key", return_value=True
+    ) as dispatch:
+        unit.Unit(ctx, config)
+        load.assert_called_once_with(str(library))
+        dispatch.assert_called_once_with("rsinfer_ascend::p71_gate_up", "PrivateUse1")
+    assert catalog.select("moe.w8a8_experts@1", {}).solution == "ascend.p71_gate_up"
+    with patch.object(torch.ops, "load_library"), patch.object(torch._C, "_dispatch_has_kernel_for_dispatch_key",
+                                                              return_value=False):
+        ctx.register = lambda *_: None
+        with pytest.raises(RuntimeError, match="PrivateUse1"):
+            unit.Unit(ctx, config)

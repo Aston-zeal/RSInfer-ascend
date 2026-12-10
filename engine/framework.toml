@@ -17,6 +17,7 @@ modules = [
     "platforms.base",
     "platforms.fake",
     "platforms.torch_eager",
+    "platforms.ascend_eager",
     "platforms.cuda_graph",
 ]
 # Packages listed here match only the package's own __init__, not its children.

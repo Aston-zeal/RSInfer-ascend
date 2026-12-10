@@ -369,3 +369,24 @@ def test_path_overlap_protection_and_cli_recipe_discovery(tmp_path: Path) -> Non
     )
     assert proc.returncode == 0, proc.stderr
     assert "--toy-custom-flag" in proc.stdout
+
+
+def test_offline_ascend_profile_and_cuda_package_exclusion(tmp_path):
+    import argparse
+    from deploy.pkg.cli import _add_profile_flags, _effective_profile
+    from deploy.pkg.env import check_compat, merge_profile
+
+    parser = argparse.ArgumentParser()
+    _add_profile_flags(parser)
+    args = parser.parse_args(["--device", "npu", "--arch", "Ascend910_9391", "--no-probe-runtimes",
+                              "--with-runtime", "torch_npu"])
+    target = _effective_profile(args)
+    assert (target.device, target.arch, target.cuda_version) == ("npu", "ascend910_9391", "")
+    assert target.runtimes == {"torch_npu"}
+    npu = load_package(_write_pkg(tmp_path, name="npu-kernel", devices=["npu"], archs=["Ascend910_9391"]))
+    gpu = load_package(_write_pkg(tmp_path, name="cuda-kernel", devices=["cuda"]))
+    assert check_compat(npu, target).compatible
+    assert not check_compat(gpu, target).compatible
+    switched = merge_profile(TargetProfile(device="cuda", arch="sm100", cuda_version="13.0",
+                                           runtimes=frozenset({"flashinfer"})), device="npu")
+    assert (switched.arch, switched.cuda_version, switched.runtimes) == ("", "", frozenset())

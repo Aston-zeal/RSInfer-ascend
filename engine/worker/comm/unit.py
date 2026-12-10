@@ -28,7 +28,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-BACKENDS = ("gloo", "nccl")
+BACKENDS = ("gloo", "nccl", "hccl")
 
 
 class Group:
@@ -69,7 +69,7 @@ class Group:
         if self.size == 1:
             return tensor
         self.collectives += 1
-        if self.device_group is not None and tensor.is_cuda:
+        if self.device_group is not None and tensor.device.type in ("cuda", "npu"):
             out = tensor.clone()
             dist.all_reduce(out, group=self.device_group)
             return out
@@ -79,7 +79,7 @@ class Group:
 
     def _all_gather(self, tensor: torch.Tensor) -> torch.Tensor:
         """``[size * n, ...]``: every rank's ``tensor`` ``[n, ...]``, in rank order."""
-        if self.device_group is not None and tensor.is_cuda:
+        if self.device_group is not None and tensor.device.type in ("cuda", "npu"):
             out = torch.empty(self.size * tensor.shape[0], *tensor.shape[1:], dtype=tensor.dtype, device=tensor.device)
             dist.all_gather_into_tensor(out, tensor.contiguous(), group=self.device_group)
             return out
@@ -108,10 +108,14 @@ def join(size: int, rank: int, rendezvous: str, device_backend: str, timeout_s: 
         dist.init_process_group(backend="gloo", init_method=rendezvous, rank=rank, world_size=size,
                                 timeout=datetime.timedelta(seconds=timeout_s))
     device_group = None
-    if device_backend == "nccl":
-        device_group = dist.new_group(list(range(size)), backend="nccl")
-        # NCCL builds its communicator at the first collective: now, not inside a step.
-        dist.all_reduce(torch.zeros(1, device="cuda"), group=device_group)
+    if device_backend in ("nccl", "hccl"):
+        device = "npu" if device_backend == "hccl" else "cuda"
+        device_group = dist.new_group(list(range(size)), backend=device_backend)
+        try:
+            dist.all_reduce(torch.zeros(1, device=device), group=device_group)
+        except BaseException:
+            dist.destroy_process_group(device_group)
+            raise
     return Group(size, rank, device_group)
 
 

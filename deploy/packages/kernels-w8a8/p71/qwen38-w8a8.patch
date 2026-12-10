@@ -1,0 +1,202 @@
+diff --git a/packages/models/qwen38/package.toml b/packages/models/qwen38/package.toml
+index 80d947a..b05f832 100644
+--- a/packages/models/qwen38/package.toml
++++ b/packages/models/qwen38/package.toml
+@@ -8,7 +8,7 @@ tags = ["qwen", "qwen38", "qwen3.5", "hybrid", "gdn", "mtp", "eagle"]
+ [compat]
+ rsinfer = ">=0.1.0,<1.0.0"
+ python = ">=3.12"
+-devices = ["cpu", "cuda"]
++devices = ["cpu", "cuda", "npu"]
+ archs = []
+ python_packages = []
+ 
+diff --git a/packages/models/qwen38/units/models/qwen38/config.py b/packages/models/qwen38/units/models/qwen38/config.py
+index 3db7b97..7b2015e 100644
+--- a/packages/models/qwen38/units/models/qwen38/config.py
++++ b/packages/models/qwen38/units/models/qwen38/config.py
+@@ -35,13 +35,25 @@ class Qwen3_5TextConfig(msgspec.Struct, frozen=True):
+     mamba_ssm_dtype: str = ""
+     """The SSM state dtype the checkpoint asks for, in SGLang's names; empty: none (``mamba2_state_dtype``)."""
+ 
++    num_experts: int = 0
++    num_experts_per_tok: int = 0
++    moe_intermediate_size: int = 0
++    norm_topk_prob: bool = True
++
+     @staticmethod
+     def from_hf(raw: dict[str, Any]) -> Qwen3_5TextConfig:
+         """A text config, or the ``text_config`` of a ``Qwen3_5ForConditionalGeneration`` one.
+         RoPE as ``get_rope_config`` reads it: ``rope_parameters`` (v5) or ``rope_theta`` (v4)."""
+         d = raw.get("text_config", raw)
+         rope = d.get("rope_parameters") or d.get("rope_scaling") or {}
++        experts = d.get("num_experts", 0)
++        if experts and (not 1 <= d["num_experts_per_tok"] <= experts or d["moe_intermediate_size"] < 1
++                        or d.get("shared_expert_intermediate_size", 0) or d.get("decoder_sparse_step", 1) != 1
++                        or d.get("mlp_only_layers")):
++            raise ValueError("expected homogeneous routed expert layers without shared experts")
+         return Qwen3_5TextConfig(
++            num_experts=experts, num_experts_per_tok=d.get("num_experts_per_tok", 0),
++            moe_intermediate_size=d.get("moe_intermediate_size", 0), norm_topk_prob=d.get("norm_topk_prob", True),
+             vocab_size=d["vocab_size"], hidden_size=d["hidden_size"], intermediate_size=d["intermediate_size"],
+             num_hidden_layers=d["num_hidden_layers"], num_attention_heads=d["num_attention_heads"],
+             num_key_value_heads=d["num_key_value_heads"],
+diff --git a/packages/models/qwen38/units/models/qwen38/unit.py b/packages/models/qwen38/units/models/qwen38/unit.py
+index c20e610..4576294 100644
+--- a/packages/models/qwen38/units/models/qwen38/unit.py
++++ b/packages/models/qwen38/units/models/qwen38/unit.py
+@@ -28,6 +28,7 @@ import torch
+ 
+ from core.contracts.model import Assembly, WeightDecl
+ from core.contracts.state import StateDecl
++from models.qwen38 import w8a8
+ from models.qwen38.config import Dims, Qwen3_5TextConfig
+ 
+ # (param_name, shard_name, shard_id)
+@@ -97,9 +98,12 @@ def params(cfg: Qwen3_5TextConfig, dtype: str) -> list[WeightDecl]:
+                     w(p + "linear_attn.dt_bias", nv), w(p + "linear_attn.A_log", nv, fmt="f32"),
+                     w(p + "linear_attn.norm.weight", cfg.linear_value_head_dim),
+                     w(p + "linear_attn.out_proj.weight", h, d.value_dim)]
+-        out += [w(p + "mlp.gate_up_proj.weight", 2 * cfg.intermediate_size, h),
+-                w(p + "mlp.down_proj.weight", h, cfg.intermediate_size),
+-                w(p + "input_layernorm.weight", h), w(p + "post_attention_layernorm.weight", h)]
++        if cfg.num_experts:
++            out += w8a8.declarations(cfg, dtype, p + "mlp.")
++        else:
++            out += [w(p + "mlp.gate_up_proj.weight", 2 * cfg.intermediate_size, h),
++                    w(p + "mlp.down_proj.weight", h, cfg.intermediate_size)]
++        out += [w(p + "input_layernorm.weight", h), w(p + "post_attention_layernorm.weight", h)]
+     out.append(w("model.norm.weight", h))
+     if not cfg.tie_word_embeddings:
+         out.append(w("lm_head.weight", cfg.vocab_size, h))
+@@ -150,6 +154,7 @@ class Qwen3_5ForCausalLM:
+         self.cfg, self.dims = cfg, Dims.of(cfg)
+         s = services
+         self.weights, self.kv, self.gdn_states = s["state.weights@1"], s["state.kv.paged@1"], s["state.gdn.slots@1"]
++        self.catalog = s.get("kernels.catalog@1")
+         self.holder = s["state.holder@1"]
+         self.linear, self.embedding, self.norm = s["layers.linear@1"], s["layers.embedding@1"], s["layers.norm@1"]
+         self.rope, self.act, self.attn, self.gdn = (s["layers.rope@1"], s["layers.activation@1"], s["layers.attn@1"],
+@@ -220,6 +225,7 @@ class Qwen3_5ForCausalLM:
+                      ) -> set[str]:
+         """``Qwen3_5ForCausalLM.load_weights`` with TP1's weight loaders."""
+         loaded_params: set[str] = set()
++        slices: dict[str, set[int]] = {}
+         for name, loaded_weight in weights:
+             if "rotary_emb.inv_freq" in name:
+                 continue
+@@ -232,6 +238,8 @@ class Qwen3_5ForCausalLM:
+             if ".self_attn." in name:
+                 name = name.replace(".self_attn", "")
+ 
++            if self.cfg.num_experts and w8a8.load_expert(name, loaded_weight, params_dict, slices):
++                continue
+             for param_name, weight_name, shard_id in STACKED_PARAMS_MAPPING:
+                 if weight_name not in name:
+                     continue
+@@ -247,6 +255,10 @@ class Qwen3_5ForCausalLM:
+                     continue
+                 default_weight_loader(params_dict[name], loaded_weight)
+             loaded_params.add(name)
++        for key, seen in slices.items():
++            if len(seen) != params_dict[key].shape[0]:
++                raise ValueError(f"incomplete expert slices for {key}")
++            loaded_params.add(key)
+         return loaded_params
+ 
+     def output_sizes(self, name: str) -> list[int]:
+@@ -347,6 +359,8 @@ class Qwen3_5ForCausalLM:
+ 
+     def mlp(self, x: torch.Tensor, w: Mapping[str, torch.Tensor]) -> torch.Tensor:
+         """``Qwen2MoeMLP``: ``gate_up_proj``, ``SiluAndMul``, ``down_proj``."""
++        if "mlp.gate.weight" in w:
++            return w8a8.forward(self.catalog, self.cfg, x, w)
+         gate_up = self.linear.forward(x, w["mlp.gate_up_proj.weight"])
+         return self.linear.forward(self.act.silu_and_mul(gate_up), w["mlp.down_proj.weight"])
+ 
+@@ -415,7 +429,7 @@ def hf_config(path: str, inline: dict[str, Any]) -> dict[str, Any]:
+ 
+ 
+ class Unit:
+-    SERVICES = ("state.weights@1", "state.holder@1", "state.kv.paged@1", "state.gdn.slots@1", "layers.linear@1",
++    SERVICES = ("kernels.catalog@1", "state.weights@1", "state.holder@1", "state.kv.paged@1", "state.gdn.slots@1", "layers.linear@1",
+                 "layers.embedding@1", "layers.norm@1", "layers.rope@1", "layers.activation@1", "layers.attn@1",
+                 "layers.gdn@1")
+ 
+diff --git a/packages/models/qwen38/units/models/qwen38/unit.toml b/packages/models/qwen38/units/models/qwen38/unit.toml
+index e3c46e3..256214e 100644
+--- a/packages/models/qwen38/units/models/qwen38/unit.toml
++++ b/packages/models/qwen38/units/models/qwen38/unit.toml
+@@ -8,7 +8,7 @@ entry = "models.qwen38.unit:Unit"
+ services = ["model@1"]
+ 
+ [requires]
+-services = ["state.weights@1", "state.holder@1", "state.kv.paged@1", "state.gdn.slots@1", "layers.linear@1", "layers.embedding@1",
++services = ["kernels.catalog@1", "state.weights@1", "state.holder@1", "state.kv.paged@1", "state.gdn.slots@1", "layers.linear@1", "layers.embedding@1",
+             "layers.norm@1", "layers.rope@1", "layers.activation@1", "layers.attn@1", "layers.gdn@1"]
+ 
+ [reads]
+diff --git a/packages/models/qwen38/units/models/qwen38/w8a8.py b/packages/models/qwen38/units/models/qwen38/w8a8.py
+new file mode 100644
+index 0000000..f328839
+--- /dev/null
++++ b/packages/models/qwen38/units/models/qwen38/w8a8.py
+@@ -0,0 +1,58 @@
++"""Single-rank routed SwiGLU experts with dynamic symmetric activation quantization."""
++import re
++
++import torch
++
++from core.contracts.model import WeightDecl
++
++
++def declarations(cfg, dtype, prefix):
++    experts, hidden, inner = cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size
++    result = [WeightDecl(prefix + "gate.weight", (experts, hidden), dtype)]
++    for name, (out, inp) in {"gate": (inner, hidden), "up": (inner, hidden), "down": (hidden, inner)}.items():
++        result.append(WeightDecl(prefix + "experts." + name, (experts, out, inp), "i8"))
++        result.append(WeightDecl(prefix + "experts." + name + "_scales", (experts, out), "f32"))
++    return result
++
++
++EXPERT_KEY = re.compile(r"(.+\.mlp\.experts\.)(\d+)\.(gate|up|down)_proj\.(weight|weight_scale)")
++
++
++def load_expert(name, value, tensors, slices):
++    match = EXPERT_KEY.fullmatch(name)
++    if match is None:
++        return False
++    prefix, index, projection, kind = match.groups()
++    key = prefix + projection + ("_scales" if kind == "weight_scale" else "")
++    if key not in tensors:
++        return False
++    expert = int(index)
++    target = tensors[key][expert]
++    if kind == "weight_scale" and value.shape == (*target.shape, 1):
++        value = value.squeeze(-1)
++    if (target.shape != value.shape or
++            (kind == "weight" and value.dtype != torch.int8) or
++            (kind == "weight_scale" and not value.is_floating_point())):
++        raise ValueError(f"invalid W8A8 tensor {name}: {value.dtype} {value.shape}")
++    seen = slices.setdefault(key, set())
++    if expert in seen:
++        raise ValueError(f"duplicate checkpoint tensor {name}")
++    target.copy_(value)
++    seen.add(expert)
++    return True
++
++
++def forward(catalog, cfg, x, weights):
++    logits = torch.nn.functional.linear(x, weights["mlp.gate.weight"])
++    probs, ids = logits.float().softmax(-1).topk(cfg.num_experts_per_tok, dim=-1)
++    if cfg.norm_topk_prob:
++        probs = probs / probs.sum(-1, keepdim=True)
++    hidden = x.float()
++    steps = hidden.abs().amax(-1, keepdim=True) / 127
++    steps = torch.where(steps == 0, 1.0, steps)
++    tokens = (hidden / steps).round().clamp(-127, 127).to(torch.int8)
++    active = torch.ones(x.shape[0], device=x.device, dtype=torch.bool)
++    experts = {k.removeprefix("mlp.experts."): v for k, v in weights.items() if k.startswith("mlp.experts.")}
++    output, _ = catalog.call("moe.w8a8_experts@1", {"tokens": len(x), "width": x.shape[-1]},
++                             tokens, steps.flatten(), ids, probs, active, experts)
++    return output.to(x.dtype)

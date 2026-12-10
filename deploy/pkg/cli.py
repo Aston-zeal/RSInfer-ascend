@@ -81,8 +81,8 @@ class _CandidateVerifyFailed(Exception):
 
 
 def _add_profile_flags(parser: argparse.ArgumentParser, *, allow_reprobe: bool = False) -> None:
-    parser.add_argument("--device", choices=("cpu", "cuda"), default=None, help="Target device override (default: probe or inherit)")
-    parser.add_argument("--arch", default=None, help="Target GPU SM arch override, e.g. sm90, sm100, sm103")
+    parser.add_argument("--device", choices=("cpu", "cuda", "npu"), default=None, help="Target device override (default: probe or inherit)")
+    parser.add_argument("--arch", default=None, help="Target device architecture, e.g. sm100 or Ascend910_9391")
     parser.add_argument("--cuda", default=None, help="Target CUDA version override, e.g. 12.8, 13.2")
     parser.add_argument("--with-runtime", action="append", default=[],
                         help="Pretend runtime package is available (e.g. triton, flashinfer, tilelang)")
@@ -140,6 +140,8 @@ def _augment_profile_from_registry(
     if bool(getattr(args, "no_probe_runtimes", False)):
         return profile
     reprobe = bool(getattr(args, "reprobe", False))
+    if profile.device == "npu" and not profile_matches_local_host(profile):
+        return profile
     without: list[str] = list(getattr(args, "without_runtime", ()))
     if lock_prev is not None and not reprobe:
         if not profile_matches_local_host(profile):

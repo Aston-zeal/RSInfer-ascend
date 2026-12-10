@@ -1,0 +1,12 @@
+[unit]
+id = "replay.qwen_layer"
+kind = "logic"
+process = ["worker"]
+entry = "qwen_w8a8_layer.unit:Unit"
+
+[provides]
+services = ["model@1"]
+
+[requires]
+services = ["state.weights@1", "kernels.catalog@1", "replay.inputs@1"]
+

@@ -93,7 +93,13 @@ def child_env(environ: Mapping[str, str], spec: ProcSpec, code_root: Path) -> di
            if k not in CODE_SOURCE_VARS and k != "CUDA_VISIBLE_DEVICES"}
     env["PYTHONPATH"] = str(code_root)
     env["PYTHONDONTWRITEBYTECODE"] = "1"  # snapshots are read-only
-    env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in spec.gpus)
+    devices = ",".join(str(g) for g in spec.gpus)
+    if spec.platform == "ascend_eager":
+        if not devices:
+            raise ValueError("ascend_eager worker needs assigned NPU IDs")
+        env["ASCEND_RT_VISIBLE_DEVICES"] = devices
+    else:
+        env["CUDA_VISIBLE_DEVICES"] = devices
     return env
 
 

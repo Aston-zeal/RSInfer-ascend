@@ -1,0 +1,15 @@
+[package]
+name = "kernels-w8a8"
+version = "0.1.0"
+category = "kernel"
+description = "Routed W8A8 experts for eager workers"
+
+[compat]
+python = ">=3.12"
+devices = ["cpu", "npu"]
+
+[provides]
+capabilities = ["moe.w8a8_experts@1"]
+
+[entry]
+units_root = "units"

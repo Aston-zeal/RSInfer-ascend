@@ -1,0 +1,156 @@
+"""Routed W8A8 experts for CPU-resident activations and weights."""
+
+from functools import partial
+from pathlib import Path
+
+import torch
+
+from core.contracts.kernels import Definition, Implementation, Solution, Tolerance
+
+
+def integer_matmul(rows, weights):
+    return rows.int() @ weights.int().T
+
+
+def npu_matmul(lhs, weights):
+    import torch_npu
+
+    rhs = weights.T.contiguous().to(lhs.device)
+    scale = torch.ones(rhs.shape[1], dtype=torch.float32, device=lhs.device)
+    accum = torch_npu.npu_quant_matmul(lhs, rhs, scale, output_dtype=torch.int32)
+    if accum.device != lhs.device or accum.dtype != torch.int32:
+        raise RuntimeError("expected an int32 accumulator on the input NPU")
+    return accum
+
+
+def ascend_matmul(rows, weights):
+    return npu_matmul(rows.to("npu"), weights).cpu()
+
+
+@torch.inference_mode()
+def routed_experts(tokens, scales, expert_ids, probabilities, active, weights, *, matmul=integer_matmul, paired=None):
+    """Return FP32 combined rows and assignment counts. A route ID of -1 pads a top-k slot.
+
+    Weights are batched [experts, out, in] int8; each *_scales is [experts, out].
+    Router tensors [tokens, top_k] may include repeated IDs; every live slot contributes.
+    """
+    if tokens.ndim != 2 or scales.shape != tokens.shape[:1] or active.shape != scales.shape:
+        raise ValueError("tokens, token scales and active mask must agree on rows")
+    if tokens.dtype != torch.int8 or active.dtype != torch.bool:
+        raise ValueError("expected int8 tokens and a boolean active mask")
+    if (expert_ids.ndim != 2 or expert_ids.shape != probabilities.shape
+            or expert_ids.shape[0] != len(tokens) or expert_ids.dtype != torch.long):
+        raise ValueError("expected matching [tokens, top_k] route weights and int64 IDs")
+    if scales.dtype != torch.float32 or probabilities.dtype != torch.float32:
+        raise ValueError("expected FP32 token scales and routing probabilities")
+    experts, inner, width = weights["gate"].shape
+    if width != tokens.shape[1] or min(inner, width, experts) < 1:
+        raise ValueError("gate shape does not match the token width or has an empty dimension")
+    for name, shape in (("gate", (experts, inner, width)), ("up", (experts, inner, width)),
+                        ("down", (experts, width, inner))):
+        matrix, channels = weights[name], weights[name + "_scales"]
+        if matrix.shape != shape or matrix.dtype != torch.int8:
+            raise ValueError(f"{name} must be int8 with shape {shape}")
+        if channels.shape != shape[:2] or channels.dtype != torch.float32:
+            raise ValueError(f"{name}_scales must have one FP32 scale per expert output channel")
+    if ((expert_ids[active] < -1) | (expert_ids[active] >= experts)).any():
+        raise ValueError("active route contains an unknown expert")
+    output = torch.zeros(tokens.shape, dtype=torch.float32, device=tokens.device)
+    counts = []
+    for expert in range(experts):
+        rows, slots = ((expert_ids == expert) & active[:, None]).nonzero(as_tuple=True)
+        counts.append(rows.numel())
+        if rows.numel() == 0:
+            continue
+
+        def project(values, step, name):
+            return (matmul(values, weights[name][expert]).float() * step
+                    * weights[name + "_scales"][expert])
+
+        values, steps = tokens[rows], scales[rows, None]
+        if paired is None:
+            gate, up = project(values, steps, "gate"), project(values, steps, "up")
+        else:
+            gate_acc, up_acc = paired(values, weights["gate"][expert], weights["up"][expert])
+            gate = gate_acc.float() * steps * weights["gate_scales"][expert]
+            up = up_acc.float() * steps * weights["up_scales"][expert]
+        hidden = torch.nn.functional.silu(gate) * up
+        step = hidden.abs().amax(dim=1, keepdim=True) / 127
+        step = torch.where(step == 0, 1.0, step)
+        quantized = (hidden / step).round().clamp(-127, 127).to(torch.int8)
+        down = project(quantized, step, "down")
+        output.index_add_(0, rows, probabilities[rows, slots, None] * down)
+    return output, counts
+
+
+def offloaded_experts(*args):
+    return routed_experts(*args, matmul=ascend_matmul)
+
+
+def paired_tiles(rows, gate, up, launch):
+    if rows.shape[1] != 2560 or gate.shape != (640, 2560) or up.shape != gate.shape:
+        raise ValueError("P71 expects K=2560 and 640 channels per projection")
+    tiles = []
+    for batch in rows.split(16):
+        size = batch.shape[0]
+        padded = torch.nn.functional.pad(batch, (0, 0, 0, 16 - size)).contiguous()
+        acc = launch(padded, gate, up)
+        if acc.dtype != torch.int32 or acc.device != rows.device or acc.shape != (16, 1280):
+            raise RuntimeError("invalid P71 accumulator")
+        tiles.append(acc[:size])
+    return torch.cat(tiles).chunk(2, dim=1)
+
+
+def cpu_p71_experts(*args):
+    def launch(rows, gate, up):
+        return integer_matmul(rows, torch.cat((gate, up)))
+
+    return routed_experts(*args, paired=partial(paired_tiles, launch=launch))
+
+
+def p71_pair(rows, gate, up):
+    import torch_npu
+
+    def nd(t):
+        return torch_npu.npu_format_cast(t.contiguous(), 2)
+
+    return paired_tiles(nd(rows), nd(gate), nd(up), torch.ops.rsinfer_ascend.p71_gate_up)
+
+
+def p71_experts(*args):
+    return routed_experts(*args, matmul=npu_matmul, paired=p71_pair)
+
+
+def native_experts(*args):
+    return routed_experts(*args, matmul=npu_matmul)
+
+
+class Unit:
+    def __init__(self, ctx, config):
+        name = "moe.w8a8_experts@1"
+        reference = "reference.w8a8_experts"
+        register = partial(ctx.register, "kernels.catalog@1")
+        register(Definition(name, routed_experts.__doc__, reference, Tolerance(1e-6, 1e-6)))
+        register(Implementation(Solution(reference, name, __name__ + ":routed_experts"), routed_experts))
+        if config["w8a8.cpu_p71_replay"]:
+            register(Implementation(Solution("cpu.p71_tiles", name, __name__ + ":cpu_p71_experts",
+                                             requires=["cpu"]), cpu_p71_experts))
+        if config["w8a8.offload_gemm"]:
+            register(Implementation(Solution("ascend.w8a8_experts", name, __name__ + ":offloaded_experts",
+                                             requires=["cpu"]), offloaded_experts))
+        if any("npu" in dev.capabilities for dev in ctx.platform.devices()):
+            path = config["w8a8.p71_library"]
+            if path:
+                library = str(Path(path).resolve(strict=True))
+                if (hasattr(torch.ops.rsinfer_ascend, "p71_gate_up")
+                        and library not in torch.ops.loaded_libraries):
+                    raise RuntimeError("a P71 operator is already registered; start a new worker for a new library")
+                torch.ops.load_library(library)
+                if not torch._C._dispatch_has_kernel_for_dispatch_key(
+                        "rsinfer_ascend::p71_gate_up", "PrivateUse1"):
+                    raise RuntimeError("P71 library lacks a PrivateUse1 kernel")
+                register(Implementation(Solution("ascend.p71_gate_up", name, __name__ + ":p71_experts",
+                                                 requires=["npu"]), p71_experts))
+            else:
+                register(Implementation(Solution("ascend.native_experts", name, __name__ + ":native_experts",
+                                                 requires=["npu"]), native_experts))

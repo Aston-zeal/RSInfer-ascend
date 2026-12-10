@@ -103,7 +103,7 @@ def check_compat(pkg: PackageManifest, profile: TargetProfile) -> CompatCheck:
         score *= 0.25
     if c.archs:
         if not profile.arch:
-            reasons.append(f"requires GPU arch in {list(c.archs)} (target arch unspecified)")
+            reasons.append(f"requires device arch in {list(c.archs)} (target arch unspecified)")
             score *= 0.6
         elif profile.arch.lower() not in {a.lower() for a in c.archs}:
             reasons.append(f"arch {profile.arch!r} not in supported {list(c.archs)}")
@@ -147,6 +147,10 @@ def profile_matches_local_host(profile: TargetProfile) -> bool:
         try:
             import torch
 
+            if profile.device.lower() == "npu":
+                import torch_npu  # noqa: F401 - registers torch.npu
+
+                return torch.npu.is_available()
             if torch.cuda.is_available():
                 local_device = "cuda"
         except Exception:  # noqa: BLE001
@@ -216,16 +220,27 @@ def probe_environment(
         except Exception:  # noqa: BLE001
             pass
 
+    if device in (None, "npu") and detected_device == "cpu" and arch is None:
+        try:
+            import torch
+            import torch_npu  # noqa: F401 - registers torch.npu
+
+            if torch.npu.is_available():
+                detected_device = "npu"
+                detected_arch = torch.npu.get_device_name(0).lower()
+        except (ImportError, AttributeError, RuntimeError, OSError):
+            pass
+
     final_device = (device or detected_device).lower()
     if final_device == "cpu":
         final_arch = ""
         final_cuda = ""
     else:
         final_arch = (arch if arch is not None else detected_arch).lower()
-        final_cuda = (cuda if cuda is not None else cuda_ver).strip()
+        final_cuda = (cuda if cuda is not None else cuda_ver).strip() if final_device == "cuda" else ""
 
     runtimes: set[str] = set()
-    if detect_runtimes:
+    if detect_runtimes and (final_device != "npu" or profile_matches_local_host(TargetProfile(device="npu"))):
         runtimes.update(probe_runtime_packages((*KNOWN_RUNTIMES, *extra_runtimes_to_probe)))
     runtimes.update(r.strip() for r in with_runtimes if r.strip())
     runtimes.difference_update(r.strip() for r in without_runtimes if r.strip())
@@ -257,9 +272,10 @@ def merge_profile(
         final_arch = ""
         final_cuda = ""
     else:
-        final_arch = (arch if arch is not None else base.arch).lower()
-        final_cuda = (cuda if cuda is not None else base.cuda_version).strip()
-    runtimes = set() if clear_runtimes else set(base.runtimes)
+        inherited_arch = base.arch if base.device == final_device else ""
+        final_arch = (arch if arch is not None else inherited_arch).lower()
+        final_cuda = (cuda if cuda is not None else base.cuda_version).strip() if final_device == "cuda" else ""
+    runtimes = set() if clear_runtimes or final_device != base.device else set(base.runtimes)
     runtimes.update(r.strip() for r in with_runtimes if r.strip())
     runtimes.difference_update(r.strip() for r in without_runtimes if r.strip())
     return TargetProfile(

@@ -1,0 +1,116 @@
+"""Run the Qwen routed MLP through a decode worker, using the same checkpoint for both arms."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+from shutil import copyfile
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+
+import torch
+from safetensors.torch import save_file
+from w8a8_expert_replay import HERE, replay
+
+
+def prepare(case, path, pattern):
+    from models.qwen38.config import Qwen3_5TextConfig
+
+    experts = case["experts"]
+    if len(experts) != 2:
+        raise ValueError("the archived replay uses two experts")
+    cfg = Qwen3_5TextConfig.from_hf(dict(hidden_size=2560, intermediate_size=640, vocab_size=32,
+        num_hidden_layers=1, num_attention_heads=1, num_key_value_heads=1, head_dim=16, rms_norm_eps=1e-6,
+        linear_num_value_heads=1, linear_num_key_heads=1, linear_key_head_dim=8, linear_value_head_dim=8,
+        linear_conv_kernel_dim=4, full_attention_interval=1, num_experts=2, num_experts_per_tok=1,
+        moe_intermediate_size=640))
+    active = [i for i, enabled in enumerate(case["active"]) if enabled and any(case["tokens"][i])]
+    # Repeat nonzero active rows to the measured 14-row boundary. Router weights are constructed.
+    source = [active[i % len(active)] for i in range(14)]
+    hidden = torch.zeros(14, cfg.hidden_size)
+    for row, idx in enumerate(source):
+        hidden[row, :2] = torch.tensor(case["tokens"][idx]) * case["token_scales"][idx]
+    prefix = "model.layers.0.mlp."
+    router = torch.zeros(2, cfg.hidden_size)
+    axis = 0 if pattern == "balanced" else 1
+    router[:, axis] = torch.tensor([1., -1.])
+    tensors = {prefix + "gate.weight": router}
+    for i, expert in enumerate(experts):
+        for name in ("gate", "up", "down"):
+            dims = (2560, 640) if name == "down" else (640, 2560)
+            matrix = torch.zeros(dims, dtype=torch.int8)
+            matrix[:2, :2] = torch.tensor(expert[name], dtype=torch.int8)
+            scales = torch.ones(dims[0], 1)
+            scales[:2, 0] = torch.tensor(expert[name + "_scales"])
+            key = f"{prefix}experts.{i}.{name}_proj."
+            tensors[key + "weight"] = matrix
+            tensors[key + "weight_scale"] = scales
+    save_file(tensors, str(path))
+    # Independent small-dimensional oracle; never reads the packed loader output.
+    ids = (hidden[:, axis] < 0).long()
+    expected = torch.zeros_like(hidden)
+    for row, idx in enumerate(ids.tolist()):
+        expert = experts[idx]
+
+        def quant(x):
+            scale = x.abs().max() / 127
+            scale = scale if scale > 0 else torch.tensor(1.)
+            return (x / scale).round().clamp(-127, 127), scale
+
+        def project(x, scale, name):
+            return (torch.tensor(expert[name]).float() @ x) * scale * torch.tensor(expert[name + "_scales"])
+
+        x, step = quant(hidden[row, :2])
+        mid = torch.nn.functional.silu(project(x, step, "gate")) * project(x, step, "up")
+        x, step = quant(mid)
+        expected[row, :2] = project(x, step, "down")
+    return cfg, hidden, ids, expected
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("fixture", type=Path)
+    parser.add_argument("result", type=Path)
+    parser.add_argument("--model-units", required=True, type=Path, help="patched qwen38 package units directory")
+    parser.add_argument("--pattern", choices=["balanced", "skewed"], required=True)
+    parser.add_argument("--device", choices=["cpu", "npu"], default="cpu")
+    parser.add_argument("--p71-library", type=Path)
+    args = parser.parse_args()
+    npu = args.device == "npu"
+    if npu != bool(args.p71_library):
+        parser.error("NPU A/B requires --device npu and --p71-library together")
+    sys.path.insert(0, str(args.model_units.resolve(strict=True)))
+    case = json.loads(args.fixture.read_bytes())
+    with TemporaryDirectory() as tmp:
+        checkpoint = Path(tmp) / "layer.safetensors"
+        cfg, hidden, ids, expected = prepare(case, checkpoint, args.pattern)
+        def inputs(_, path, device):
+            copyfile(checkpoint, path)
+            return SimpleNamespace(cfg=cfg, hidden=hidden.to(device))
+
+        report = {"fixture_sha256": hashlib.sha256(args.fixture.read_bytes()).hexdigest(),
+                  "checkpoint_sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
+                  "device": args.device, "pattern": args.pattern, "shape": list(hidden.shape), "arms": {}}
+        for arm in ("baseline", "candidate"):
+            candidate = arm == "candidate"
+            solution = (("ascend.p71_gate_up" if candidate else "ascend.native_experts") if npu else
+                        ("cpu.p71_tiles" if candidate else "reference.w8a8_experts"))
+            result = replay({"tokens": list(range(len(hidden)))}, args.device, expected_solution=solution,
+                            p71_library=args.p71_library if candidate else None, native_npu=npu,
+                            cpu_p71=candidate and not npu, inputs=inputs, model_unit=HERE / "qwen_w8a8_layer")
+            observed = torch.tensor(result.pop("outputs"))
+            torch.testing.assert_close(observed, expected, rtol=1e-6, atol=1e-6)
+            assert result["expert_ids"] == ids[:, None].tolist()
+            assert result["tokens_per_expert"] == ids.bincount(minlength=2).tolist()
+            assert result["worker"]["sampled_tokens"] == expected.argmax(-1).tolist()
+            report["arms"][arm] = {**result, "max_abs_error": float((observed - expected).abs().max())}
+            if candidate:
+                torch.testing.assert_close(observed, baseline, rtol=1e-6, atol=1e-6)
+                report["ab_max_abs_error"] = float((observed - baseline).abs().max())
+            else:
+                baseline = observed
+        args.result.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

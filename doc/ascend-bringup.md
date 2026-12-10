@@ -1,0 +1,80 @@
+# Ascend target bring-up
+
+The package profile accepts device `npu`, a SoC architecture string and optional Python runtime requirements. To resolve for another machine, pass `--device npu --arch Ascend910_9391 --no-probe-runtimes --with-runtime torch_npu` to the package command. This declares a target; it does not verify the target's CANN installation. A package must opt in using `compat.devices = ["npu"]`. Existing CPU/CUDA manifests keep their defaults.
+
+## Runtime seams still to port
+
+| Source | Current dependency | First acceptance check |
+| --- | --- | --- |
+| deploy/rsinfer.py | serve --device npu selects ascend_eager and uses topology device IDs | One visible NPU maps to one worker, with eager execution explicitly selected |
+| engine/platforms/torch_eager | ascend_eager shares eager buffer management and targets logical NPU devices | A real tensor resides on npu:0; allocation, views, stable pointers and release obey the platform contract |
+| engine/platforms/cuda_graph | CUDA streams and graph capture | Eager path runs without importing CUDA graph implementations; assess Ascend graph capture separately |
+| Worker and model packages | Device placement, collectives and accelerator-specific kernels | Compare deterministic single-die logits to a reference before introducing HCCL or quantized kernels |
+
+Package resolution alone does not qualify an inference worker. After single-die inference, verify an update to a stateless unit preserves the weight buffer, and verify a failed update restores the baseline output. Multi-rank collectives and service performance require separate device runs.
+
+## W8A8 专家数值回放
+
+安装带有 `moe-w8a8-reference` 任务的 InferRSI，并在 RSInfer 仓库根目录使用装有 CPU PyTorch、safetensors、pyzmq 和 msgspec 的环境运行下列命令。两端只交换 JSON 文件，可以使用独立的 Python 环境。
+
+```sh
+for routing in balanced skewed; do
+  inferrsi benchmarks run moe-w8a8-reference --case "$routing" --emit-input > "$routing.input.json" || exit 1
+  PYTHONPATH=engine python doc/evaluations/w8a8_expert_replay.py "$routing.input.json" "$routing.output.json" || exit 1
+  inferrsi benchmarks run moe-w8a8-reference --case "$routing" --check-output "$PWD/$routing.output.json" || exit 1
+done
+```
+
+可独立安装的算子包位于 `deploy/packages/kernels-w8a8`。模型可通过 `kernels.catalog@1.call("moe.w8a8_experts@1", shape, tokens, scales, expert_ids, probabilities, active, weights)` 调用它。激活为 INT8，形状为 [行数, 隐层宽度]，每行一个 FP32 量化尺度。路由 ID 和概率均为 [行数, top_k]，ID 使用 int64，-1 表示空槽。active 是布尔行掩码。weights 中的 gate、up、down 均为按专家堆叠的 INT8 矩阵，各自的 *_scales 为逐专家逐输出通道的 FP32 尺度。返回合并后的 FP32 行张量和逐专家有效路由次数。
+
+回放在本地进程加载 worker 单元，权重由 `state.weights@1` 从临时 safetensors 读取。一层验收模型将计划里的 token ID 映射到用例的激活和路由。序列化的 decode 计划通过内存队列进入 `core.worker`，经过 `executors.pytorch`、`core.plan` 和模型 forward，再由 catalog 调用算子。采样器保存实际收到的浮点输出，worker 按标准协议返回采样 token 和步骤统计。脚本核对回包的 rank、epoch、行号、采样 token 和实际执行的 solution 后才写结果。InferRSI 在独立进程验算输出和专家计数。这一验收覆盖单 worker 的执行和数值语义。完整模型、跨进程调度和设备性能需分别验证。
+
+在安装了匹配版本 CANN 和 torch_npu 的环境里，给回放脚本加上 `--gemm-backend npu`，将结果写入独立的文件。该路径使用当前逻辑 NPU 执行 gate、up 和 down 的 INT8 矩阵乘法，取回 INT32 累加值，其余步骤在 CPU 上执行。这样可以单独定位矩阵乘法的数值偏差。结果中的 `gemm_backend` 记录所选路径。设备验证需实际跑通两个用例，本地 CPU 用例仅用于对照。[Ascend npu_quant_matmul 的 A3 输入输出约束](https://www.hiascend.com/document/detail/en/Pytorch/2610/apiref/customapi/docs/en/custom_APIs/torch_npu/torch_npu-npu_quant_matmul.md)
+
+## Ascend worker 平台
+
+`serve --device npu` 选择 `ascend_eager`。每个 worker 按拓扑分配的设备 ID 设置 ASCEND_RT_VISIBLE_DEVICES，单进程在逻辑 NPU 0 上分配张量。显式设备列表沿用 --gpus。Ascend eager 通过 torch_npu 查询设备和显存、获取当前 stream、同步设备。多 rank 的设备通信组选择 HCCL，主机控制数据沿用 Gloo。模型包仍须声明支持 npu 并提供设备兼容的实现。当前验证覆盖本地配置与运行时分派，真机分配、通信、完整模型仍待验证。本地算子分析与候选验收见下文。
+
+## 用已有 W8A8 计数器测试候选
+
+在仓库根目录运行。两个 skill 仓库使用本地检出，InferRSI 环境需要包含 moe-w8a8-reference。输出目录须为新目录。
+
+```sh
+PYTHONPATH=engine python doc/evaluations/w8a8_tuning_round.py \
+  --counters "$W8A8_COUNTERS" --msagent "$MSAGENT_ROOT" --cannbot "$CANNBOT_ROOT" \
+  --infer-src "$INFERRSI_ROOT/src" --infer-python "$INFERRSI_PYTHON" --output "$NEW_ROUND"
+```
+
+输入为 CloudMoeFusion 的逐 rank 计数器摘要。适配器把各流水时间的中位数除以同 rank 的任务时长中位数，交给 msAgent bound_analyzer 初筛。输出中的原始 occupancy 提示仅适用于逐 block 数据，在本回放中不可使用。脚本用 CANNBot bottleneck_to_sources 检索策略，在匹配 P71 时生成独立的 CPU 候选包。两个专家投影复用一次转换后的输入矩阵，用于验证共享输入的数值语义。设备端 L1 IBShare 的实现、适用条件和实际加速仍需另行验证。已有候选包也可通过 w8a8_expert_replay.py 的 --units-root 与 --expect-solution 送入同一个验收入口。
+
+## P71 设备端候选
+
+`deploy/packages/kernels-w8a8/p71/generate.py` 接收上一轮的结果目录、原始计数器与本地 CANNBot 检出。它核对策略、数据摘要和采集形状，使用 CANNBot 的直调 Torch 扩展 CMake 模板与 RSInfer 的 INT8 专用 kernel 模板生成独立源工程。source_manifest.json 记录输入与生成文件的 SHA256。当前为 dav-2201 实验候选。P71 原始策略卡标注 A2，A3 的工具链兼容性与实际分块需要实测。
+
+```sh
+python deploy/packages/kernels-w8a8/p71/generate.py --round-dir "$ROUND" --counters "$COUNTERS" --cannbot "$CANNBOT_ROOT" --output "$NEW_PROJECT"
+cmake -S "$NEW_PROJECT" -B "$NEW_PROJECT/build" -DPython3_EXECUTABLE="$(command -v python)"
+cmake --build "$NEW_PROJECT/build" --target p71_ops
+python deploy/packages/kernels-w8a8/p71/verify_device.py "$NEW_PROJECT/build/libp71_ops.so"
+```
+
+编译使用已配置 CANN 的 Linux 环境和匹配的 torch_npu。worker 启动时通过 `w8a8.p71_library` 指定该库的绝对路径，检查 PrivateUse1 注册，再向 catalog 注册 `ascend.p71_gate_up`。每个新二进制使用新 worker 进程。已有模型需通过 `moe.w8a8_experts@1` 调用专家层。设备 worker 回放入口支持 `--p71-library`，需传入宽度 2560、每专家中间维度 640 的用例。
+
+每次投影将有效路由分块至 16 行。单个 MIX 块的两路共享 16 × 2560 字节的输入，分别乘以 gate 和 up 权重并写入 INT32 输出的不同列。实际 tiling 必须给出两路各 640 列、完整 M/K 分块及 A 在 L1 全载。缩放、SwiGLU、再量化、down 和 combine 由 worker 继续在 NPU 执行。该实现每块包含 tiling 计算和上传，首次上机验收以正确性为准。记录选中的 solution、实测 MTE2 和端到端 TPOT 后才判定收益。
+
+### Qwen 稀疏 MLP 的同路径 A/B
+
+模型包在独立的 rsinfer-packages 仓库。将本仓库的补丁应用到该仓库的固定版本，然后使用其中的 qwen38 包和本仓库的 kernels-w8a8 包。保留原有 dense MLP 和 MTP dense MLP 分支。带专家的 decoder MLP 通过 router 计算 FP32 softmax/top-k，按需归一化，动态量化输入，再调用 catalog。当前实现面向单 rank、同构 routed-only SwiGLU 层。完整 Flash-Next 模型的注意力、共享专家及 EP 通信需要另外适配。
+
+从 RSInfer 根目录执行，令 PKGS 指向独立包仓库的干净检出，FIXTURE 指向已有 balanced 或 skewed W8A8 JSON 文件。
+
+```sh
+git -C "$PKGS" checkout 1abf82b1577acef24f4c74dcda6f4d9b8e81a42e
+git -C "$PKGS" apply "$PWD/deploy/packages/kernels-w8a8/p71/qwen38-w8a8.patch"
+PYTHONPATH=engine python doc/evaluations/qwen_w8a8_ab.py "$FIXTURE" result.json \
+  --model-units "$PKGS/packages/models/qwen38/units" --pattern balanced
+```
+
+另一次回放用 skewed JSON 和 `--pattern skewed`。驱动从夹具中取活跃非零输入与专家权重，扩展到 14 行和目标 2560/640 维度，并生成可复现的 router 权重。它只创建一次含 `model.layers.0.mlp.gate.weight` 和逐专家 `{gate,up,down}_proj.{weight,weight_scale}` 的 safetensors。两个 worker 实例分别通过原模型的加载器将相同文件装入，再调用同一个模型方法。报告包含文件摘要、实际路由、catalog 选择、采样和逐元素误差。
+
+在 A3 配好 torch_npu 并编译 P71 后，同一回放命令增加 `--device npu --p71-library /absolute/path/to/candidate.so`。A 使用 NPU 原生 gate/up，B 加载自定义算子。两臂复用相同输入、router、量化、down 和 combine。模型单元本身也使用同一 catalog，启动配置中 A 的 `w8a8.p71_library` 为空，B 填库路径。此回放验收一层的数值正确性，真实模型权重及服务性能需要独立测量。

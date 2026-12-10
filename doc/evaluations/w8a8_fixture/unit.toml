@@ -1,0 +1,11 @@
+[unit]
+id = "replay.expert_model"
+kind = "logic"
+process = ["worker"]
+entry = "w8a8_fixture.unit:Unit"
+
+[provides]
+services = ["model@1"]
+
+[requires]
+services = ["state.weights@1", "kernels.catalog@1", "replay.inputs@1"]

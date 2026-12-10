@@ -1,0 +1,40 @@
+#include "acl/acl.h"
+#include <ATen/ATen.h>
+#include <c10/core/DeviceGuard.h>
+#include <torch/library.h>
+#include "torch_npu/csrc/core/npu/NPUStream.h"
+#include <vector>
+
+extern "C" size_t p71_tiling_bytes();
+extern "C" int p71_plan(void*, size_t*);
+extern "C" void p71_launch(aclrtStream, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*);
+
+static at::Tensor gate_up(const at::Tensor& a, const at::Tensor& gate, const at::Tensor& up)
+{
+    TORCH_CHECK(a.device().type() == c10::DeviceType::PrivateUse1, "NPU input required");
+    const c10::DeviceGuard device(a.device());
+    for (const auto* t : {&a, &gate, &up}) {
+        TORCH_CHECK(t->device() == a.device() && t->scalar_type() == at::kChar &&
+                    t->dim() == 2 && t->is_contiguous(), "expected contiguous NPU INT8 matrices");
+    }
+    TORCH_CHECK(a.size(0) == 16 && a.size(1) == @WIDTH@ && gate.size(0) == @INNER@ &&
+                gate.size(1) == a.size(1) && gate.sizes() == up.sizes(), "unsupported P71 shape");
+    const size_t bytes = p71_tiling_bytes();
+    std::vector<uint32_t> host((bytes + 3) / 4);
+    size_t workspace = 0;
+    const int status = p71_plan(host.data(), &workspace);
+    TORCH_CHECK(status == 0 && workspace > 0, "P71 shared-A tiling unavailable, status ", status);
+    auto dev = at::empty({static_cast<int64_t>(bytes)}, a.options().dtype(at::kByte));
+    auto ws = at::empty({static_cast<int64_t>(workspace)}, dev.options());
+    auto out = at::empty({16, 2 * gate.size(0)}, a.options().dtype(at::kInt));
+    auto stream = c10_npu::getCurrentNPUStream().stream(true);
+    TORCH_CHECK(aclrtMemcpy(dev.data_ptr(), bytes, host.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE)
+                == ACL_SUCCESS, "P71 tiling upload failed");
+    p71_launch(stream, (uint8_t*)a.data_ptr(), (uint8_t*)gate.data_ptr(), (uint8_t*)up.data_ptr(),
+               (uint8_t*)out.data_ptr(), ws.data_ptr<uint8_t>(), dev.data_ptr<uint8_t>());
+    return out;
+}
+TORCH_LIBRARY_FRAGMENT(rsinfer_ascend, m) {
+    m.def("p71_gate_up(Tensor a, Tensor gate, Tensor up) -> Tensor");
+}
+TORCH_LIBRARY_IMPL(rsinfer_ascend, PrivateUse1, m) { m.impl("p71_gate_up", TORCH_FN(gate_up)); }

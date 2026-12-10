@@ -1,0 +1,71 @@
+#include "kernel_operator.h"
+#include "lib/matmul_intf.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "tiling/tiling_api.h"
+#include "tiling/platform/platform_ascendc.h"
+#include "acl/acl.h"
+#include <cstring>
+
+// One physical MIX block, two AIVs. Both see all of A. B is transposed ND
+// [N,K] per projection. The two output stripes share a row stride of 2*N.
+using A = AscendC::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, int8_t,
+                              false, LayoutMode::NONE, true>;
+using B = AscendC::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, int8_t, true>;
+using C = AscendC::MatmulType<AscendC::TPosition::GM, CubeFormat::ND, int32_t>;
+
+extern "C" __global__ __aicore__ void p71_gate_up(
+    GM_ADDR rows, GM_ADDR gate, GM_ADDR up, GM_ADDR output,
+    __gm__ uint8_t* __kfc_workspace__ workspace, GM_ADDR tiling)
+{
+    TCubeTiling t;
+    auto dst = reinterpret_cast<uint32_t*>(&t);
+    auto src = reinterpret_cast<__gm__ uint32_t*>(tiling);
+    for (unsigned i = 0; i < sizeof(t) / sizeof(uint32_t); ++i) dst[i] = src[i];
+    AscendC::TPipe pipe;
+    AscendC::Matmul<A, B, C, C, CFG_IBSHARE_NORM> mm;
+    REGIST_MATMUL_OBJ(&pipe, GetSysWorkSpacePtr(), mm, &t);
+    const unsigned lane = AscendC::GetBlockIdx();
+    AscendC::GlobalTensor<int8_t> a, b;
+    AscendC::GlobalTensor<int32_t> c;
+    a.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(rows));
+    b.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(lane == 0 ? gate : up));
+    c.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(output) + lane * t.singleCoreN);
+    mm.SetTensorA(a, false);
+    mm.SetTensorB(b, true);
+    mm.IterateAll(c);
+    mm.End();
+}
+
+// Host side of the ASC translation unit. Do not launch on a tiler's fallback shape.
+extern "C" size_t p71_tiling_bytes() { return sizeof(TCubeTiling); }
+
+extern "C" int p71_plan(void* bytes, size_t* workspace)
+{
+    auto platform = platform_ascendc::PlatformAscendCManager::GetInstance();
+    if (!platform) return 1;
+    constexpr int M = 16, N = @INNER@, K = @WIDTH@;
+    namespace mt = matmul_tiling;
+    mt::MultiCoreMatmulTiling api(*platform);
+    api.SetDim(2);
+    api.SetAType(mt::TPosition::GM, mt::CubeFormat::ND, mt::DataType::DT_INT8, false);
+    api.SetBType(mt::TPosition::GM, mt::CubeFormat::ND, mt::DataType::DT_INT8, true);
+    api.SetCType(mt::TPosition::GM, mt::CubeFormat::ND, mt::DataType::DT_INT32);
+    api.SetOrgShape(M, 2*N, K);
+    api.SetShape(M, 2*N, K);
+    api.SetSingleShape(M, N, K);
+    api.EnableBias(false);
+    api.SetBufferSpace(-1, -1, -1);
+    TCubeTiling t{};
+    if (api.GetTiling(t) != 0 || t.usedCoreNum != 2 || t.singleCoreM != M ||
+        t.singleCoreN != N || t.singleCoreK != K || t.baseM * t.stepM < M ||
+        t.baseK * t.stepKa < K) return 2;
+    *workspace = platform->GetLibApiWorkSpaceSize();
+    std::memcpy(bytes, &t, sizeof(t));
+    return 0;
+}
+
+extern "C" void p71_launch(aclrtStream stream, uint8_t* a, uint8_t* gate, uint8_t* up,
+                           uint8_t* c, uint8_t* workspace, uint8_t* tiling)
+{
+    p71_gate_up<<<1, 0, stream>>>(a, gate, up, c, workspace, tiling);
+}

@@ -1,0 +1,15 @@
+[unit]
+id = "kernels.w8a8"
+kind = "logic"
+process = ["worker"]
+entry = "kernels.w8a8.unit:Unit"
+
+[requires]
+services = ["kernels.catalog@1"]
+
+[config]
+"w8a8.offload_gemm" = { type = "bool", default = false, binding = "startup", doc = "Use Ascend for the three GEMMs of a CPU-resident expert layer." }
+
+"w8a8.p71_library" = { type = "str", default = "", binding = "startup", doc = "Experimental P71 shared library for NPU workers with W8A8 2560/640 expert projections." }
+
+"w8a8.cpu_p71_replay" = { type = "bool", default = false, binding = "startup", doc = "Replay P71 tile arithmetic on a CPU worker." }

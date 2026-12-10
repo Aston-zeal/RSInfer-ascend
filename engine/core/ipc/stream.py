@@ -24,7 +24,6 @@ record just returned. The process host keeps such readers for its units
 
 from __future__ import annotations
 
-import fcntl
 import math
 import os
 import secrets
@@ -122,10 +121,12 @@ _O_MAGIC, _O_CAP, _O_HEAD, _O_TAIL, _O_WBEAT, _O_RBEAT, _O_WCLOSED, _O_RCLOSED, 
 _L_READER, _L_WRITER = 0, 1
 _FLOCK = struct.Struct("hhqqi4x")
 """``struct flock`` on 64-bit Linux: ``l_type``, ``l_whence``, ``l_start``, ``l_len``, ``l_pid``."""
-_F_OFD_GETLK: int = getattr(fcntl, "F_OFD_GETLK", 36)
-_F_OFD_SETLK: int = getattr(fcntl, "F_OFD_SETLK", 37)
-"""Linux's values (``asm-generic/fcntl.h``): a Python built without them (python-build-standalone's,
-which ``uv`` installs) has no ``fcntl.F_OFD_*``."""
+if os.name == "posix":
+    import fcntl
+
+    # Some standalone Python builds omit the Linux OFD constants.
+    _F_OFD_GETLK: int = getattr(fcntl, "F_OFD_GETLK", 36)
+    _F_OFD_SETLK: int = getattr(fcntl, "F_OFD_SETLK", 37)
 
 
 def _pad(n: int) -> int:
@@ -150,6 +151,8 @@ class _Ring:
 
     @classmethod
     def create(cls, name: str, capacity: int) -> _Ring:
+        if os.name != "posix":
+            raise NotImplementedError("shared-memory step streams require POSIX file locks")
         shm = SharedMemory(name=name, create=True, size=_HEADER + capacity)
         assert shm.buf is not None
         struct.pack_into("<QQQQddQQQ", shm.buf, 0, _MAGIC, capacity, 0, 0, 0.0, 0.0, 0, 0, 0)
@@ -157,6 +160,8 @@ class _Ring:
 
     @classmethod
     def attach(cls, name: str) -> _Ring:
+        if os.name != "posix":
+            raise NotImplementedError("shared-memory step streams require POSIX file locks")
         shm = SharedMemory(name=name, create=False)
         # Python 3.12 registers attached segments with this process's resource
         # tracker, which would unlink them when this process exits.
