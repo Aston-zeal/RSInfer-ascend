@@ -2,7 +2,7 @@ name: ci
 on:
   # Pull requests run once per push; pushes run only where pull requests land.
   push:
-    branches: [master]
+    branches: [main, master]
   pull_request:
 jobs:
   check:
