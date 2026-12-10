@@ -166,7 +166,7 @@ def test_gemma_rms_native_contract(use_residual):
     x = torch.linspace(-3, 3, 64).bfloat16()
     weight = torch.linspace(-.25, .25, 64).bfloat16()
     residual = x.flip([0]) * .3 if use_residual else None
-    summed = x + residual if use_residual else x
+    summed = x + residual if residual is not None else x
     eps = 1e-6
 
     def native(value, gamma, *, epsilon):
