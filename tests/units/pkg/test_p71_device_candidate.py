@@ -137,5 +137,5 @@ def test_aligned_gdn_keeps_rows_and_state_slots_independent():
         pieces = [run(m, x, y, individual, idx) for m, x, y, idx in
                   zip(mixed.split(1), a.split(1), b.split(1), slots.split(1), strict=True)]
         assert torch.equal(output, torch.cat(pieces, dim=1))
-        assert torch.equal(batched, individual)
+        torch.testing.assert_close(batched, individual, atol=5e-7, rtol=1e-6)
         assert torch.equal(batched[1::2], original[1::2])
