@@ -152,3 +152,5 @@ A3 的原生双投影候选通过 `packed.enabled` 选择。Qwen 加载器把 ch
 `gmm.enabled` 将本 rank 所有有效路由按专家排序，使用两次 NPU grouped matmul 分别完成合并的 gate/up 和 down 投影。专家间共享调用，激活和逐通道量化尺度保留，合并按专家顺序进行。需使用配套 Qwen 权重布局。空路由返回全零贡献。
 
 `planned.enabled` 保留两次 grouped matmul，将小 decode 批次的专家分组、累计 token 数和输出归并索引在主机上准备，再一次上传。与 `gmm.enabled` 的对照衡量准备路由的成本；它适用于 CPU 同步开销可接受的小批次，尚需按实际并发和序列长度验证。
+
+若 checkpoint 的 routed experts 是 INT8、共享专家的三个投影及 sigmoid 门权重是 FP32，使用 `--set qwen.shared_expert_fp32=true`。模型将共享专家保留为 FP32 SwiGLU，按原精度计算并在路由专家归并后相加。该启动配置会改变权重缓冲区声明，默认继续使用 W8A8 共享专家。可用 `qwen_eager_acceptance.py --fp32-shared` 对照独立模型的 logits、缓存和生成结果。

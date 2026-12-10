@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class ReferenceExperts(torch.nn.Module):
     """Two small W8A8 experts, evaluated as individual rows in the HF oracle."""
-    def __init__(self, width, inner, generator):
+    def __init__(self, width, inner, generator, floating_shared=False):
         super().__init__()
         self.router = torch.randn(2, width, generator=generator) * 0.1
         self.shared_gate = torch.randn(1, width, generator=generator) * 0.1
@@ -27,6 +27,9 @@ class ReferenceExperts(torch.nn.Module):
                 shape = (width, channels) if name == "down" else (channels, width)
                 bank = f"experts.{i}" if i < 2 else "shared_expert"
                 key = f"{bank}.{name}_proj."
+                if i == 2 and floating_shared:
+                    self.weights[key + "weight"] = torch.randn(shape, generator=generator) * 0.05
+                    continue
                 self.weights[key + "weight"] = torch.randint(-16, 17, shape, dtype=torch.int8, generator=generator)
                 self.weights[key + "weight_scale"] = 0.01 * (1 + torch.rand(shape[0], generator=generator))
 
@@ -42,6 +45,8 @@ class ReferenceExperts(torch.nn.Module):
                     scale = torch.where(scale == 0, 1., scale)
                     bank = f"experts.{expert}" if expert < 2 else "shared_expert"
                     key = f"{bank}.{name}_proj."
+                    if self.weights[key + "weight"].is_floating_point():
+                        return self.weights[key + "weight"] @ value
                     accum = self.weights[key + "weight"].float() @ (value / scale).round().clamp(-127, 127)
                     return accum * scale * self.weights[key + "weight_scale"]
 
@@ -59,6 +64,7 @@ def main():
     cli.add_argument("--http-port", type=int, help="also check the Linux serve CLI and completions endpoint")
     cli.add_argument("--ep-pair", action="store_true", help="also serve on two ranks with expert sharding and MTP")
     cli.add_argument("--ep-devices", help="two assigned physical NPU IDs, e.g. 2,3; defaults to ASCEND_RT_VISIBLE_DEVICES")
+    cli.add_argument("--fp32-shared", action="store_true", help="Use an FP32 shared expert with routed INT8 experts")
     args = cli.parse_args()
     pair_devices = args.ep_devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "")
     if args.ep_pair and args.device == "npu":
@@ -94,7 +100,7 @@ def main():
     weights = {k: v.contiguous() for k, v in hf.state_dict().items() if ".mlp." not in k}
     rng = torch.Generator().manual_seed(731)
     for index, layer in enumerate(hf.model.layers):
-        ref = ReferenceExperts(cfg["hidden_size"], cfg["moe_intermediate_size"], rng)
+        ref = ReferenceExperts(cfg["hidden_size"], cfg["moe_intermediate_size"], rng, args.fp32_shared)
         layer.mlp = ref
         prefix = f"model.layers.{index}.mlp."
         weights[prefix + "gate.weight"] = ref.router
@@ -123,7 +129,7 @@ def main():
     histories = []
     report = {"device": args.device, "tokens": expected_ids, "steps": []}
     for chunk in (None, 2):
-        worker = EagerWorker(cfg, platform, **{"weights.path": str(checkpoint), "plan.cuda_graph": "off"})
+        worker = EagerWorker(cfg, platform, **{"qwen.shared_expert_fp32": args.fp32_shared, "weights.path": str(checkpoint), "plan.cuda_graph": "off"})
         try:
             driver = Driver(worker)
             request = driver.add(0, prompt)
@@ -131,7 +137,12 @@ def main():
                 logits = driver.generate([0], 5, chunk)[0]
             solution = "ascend.native_experts" if platform else "reference.w8a8_experts"
             shared = "ascend.native_shared" if platform else "reference.w8a8_shared"
-            assert {solution, shared} <= used and request.outputs == expected_ids
+            assert solution in used and request.outputs == expected_ids
+            if args.fp32_shared:
+                assert shared not in used
+                shared = "fp32"
+            else:
+                assert shared in used
             errors = []
             for actual, expected in zip(logits, expected_logits, strict=True):
                 assert actual.device.type == args.device
@@ -162,7 +173,7 @@ def main():
 
     report["mtp"] = []
     for depth in (2, 3):
-        worker = EagerWorker(cfg, platform, **{"weights.path": str(checkpoint), "plan.cuda_graph": "off",
+        worker = EagerWorker(cfg, platform, **{"qwen.shared_expert_fp32": args.fp32_shared, "weights.path": str(checkpoint), "plan.cuda_graph": "off",
                              "spec.algorithm": "eagle", "spec.num_steps": depth - 1, "spec.num_draft_tokens": depth})
         try:
             driver = Driver(worker)
@@ -190,7 +201,8 @@ def main():
                 request.previous = request.in_batch = True
                 driver.full = False
             assert tokens[:len(expected_ids)] == expected_ids
-            assert 1 in counts[1:] and max(counts[1:]) > 1, counts
+            if not args.fp32_shared:  # Original seeded fixture exercises both accept and reject.
+                assert 1 in counts[1:] and max(counts[1:]) > 1, counts
             report["mtp"].append({"verify_width": depth, "accepted_per_decode": counts[1:],
                                   "tokens": tokens[:len(expected_ids)], "decode_device_us": device_us})
         finally:
@@ -205,6 +217,8 @@ def main():
                 "--conv-dtype", "f32", "--max-context", "64", "--max-rows", "2", "--page-size", "4",
                 "--cpu-bytes", "4194304", "--max-slots", "6", "--set", "state.kv.pages=32",
                 "--timeout", "120", "--detach"]
+            if args.fp32_shared:
+                serve_args.extend(["--set", "qwen.shared_expert_fp32=true"])
             subprocess.run(command + serve_args, check=True)
             body = dict(model="qwen-check", prompt=text, temperature=0, max_tokens=len(expected_ids), ignore_eos=True)
             req = Request(f"http://127.0.0.1:{args.http_port}/v1/completions", data=json.dumps(body).encode(),

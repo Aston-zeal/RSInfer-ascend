@@ -66,13 +66,14 @@ index 7b4f40e..3ea793b 100644
                  "state.gdn_slots",
                  "worker.batch", "layers.linear", "layers.embedding", "layers.norm", "layers.rope",
 diff --git a/packages/models/qwen38/units/models/qwen38/config.py b/packages/models/qwen38/units/models/qwen38/config.py
-index 3db7b97..ea4ed87 100644
+index 3db7b97..82c2f41 100644
 --- a/packages/models/qwen38/units/models/qwen38/config.py
 +++ b/packages/models/qwen38/units/models/qwen38/config.py
-@@ -35,13 +35,27 @@ class Qwen3_5TextConfig(msgspec.Struct, frozen=True):
+@@ -35,13 +35,28 @@ class Qwen3_5TextConfig(msgspec.Struct, frozen=True):
      mamba_ssm_dtype: str = ""
      """The SSM state dtype the checkpoint asks for, in SGLang's names; empty: none (``mamba2_state_dtype``)."""
  
++    shared_expert_fp32: bool = False
 +    shared_expert_intermediate_size: int = 0
 +    num_experts: int = 0
 +    num_experts_per_tok: int = 0
@@ -98,7 +99,7 @@ index 3db7b97..ea4ed87 100644
              num_hidden_layers=d["num_hidden_layers"], num_attention_heads=d["num_attention_heads"],
              num_key_value_heads=d["num_key_value_heads"],
 diff --git a/packages/models/qwen38/units/models/qwen38/unit.py b/packages/models/qwen38/units/models/qwen38/unit.py
-index c20e610..58b67db 100644
+index c20e610..46e8399 100644
 --- a/packages/models/qwen38/units/models/qwen38/unit.py
 +++ b/packages/models/qwen38/units/models/qwen38/unit.py
 @@ -28,6 +28,7 @@ import torch
@@ -215,7 +216,7 @@ index c20e610..58b67db 100644
          gate_up = self.linear.forward(x, w["mlp.gate_up_proj.weight"])
          return self.linear.forward(self.act.silu_and_mul(gate_up), w["mlp.down_proj.weight"])
  
-@@ -415,13 +449,18 @@ def hf_config(path: str, inline: dict[str, Any]) -> dict[str, Any]:
+@@ -415,13 +449,19 @@ def hf_config(path: str, inline: dict[str, Any]) -> dict[str, Any]:
  
  
  class Unit:
@@ -226,6 +227,7 @@ index c20e610..58b67db 100644
  
      def __init__(self, ctx: Any, config: Any) -> None:
          cfg = Qwen3_5TextConfig.from_hf(hf_config(config["model.path"], dict(config["model.hf_config"])))
++        cfg = msgspec.structs.replace(cfg, shared_expert_fp32=config["qwen.shared_expert_fp32"])
          services = {name: ctx.use(name) for name in self.SERVICES}
 +        if config["qwen.expert_parallel"]:
 +            group = ctx.use("comm.group@1")
@@ -236,10 +238,10 @@ index c20e610..58b67db 100644
          state_dtypes = {
              "kv_dtype": state_dtype("state.kv.dtype", config["state.kv.dtype"], dtype),
 diff --git a/packages/models/qwen38/units/models/qwen38/unit.toml b/packages/models/qwen38/units/models/qwen38/unit.toml
-index e3c46e3..ecfd6dc 100644
+index e3c46e3..a58c4e2 100644
 --- a/packages/models/qwen38/units/models/qwen38/unit.toml
 +++ b/packages/models/qwen38/units/models/qwen38/unit.toml
-@@ -8,11 +8,14 @@ entry = "models.qwen38.unit:Unit"
+@@ -8,11 +8,16 @@ entry = "models.qwen38.unit:Unit"
  services = ["model@1"]
  
  [requires]
@@ -256,12 +258,14 @@ index e3c46e3..ecfd6dc 100644
 +
 +[config]
 +"qwen.expert_parallel" = {type="bool", default=false, binding="startup", doc="Shard routed experts across a single scheduling domain."}
++
++"qwen.shared_expert_fp32" = {type="bool", default=false, binding="startup", doc="Load and compute a floating shared expert alongside W8A8 routed experts."}
 diff --git a/packages/models/qwen38/units/models/qwen38/w8a8.py b/packages/models/qwen38/units/models/qwen38/w8a8.py
 new file mode 100644
-index 0000000..f1f794b
+index 0000000..6b47731
 --- /dev/null
 +++ b/packages/models/qwen38/units/models/qwen38/w8a8.py
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,102 @@
 +"""Single-rank routed SwiGLU experts with dynamic symmetric activation quantization."""
 +import re
 +
@@ -275,12 +279,15 @@ index 0000000..f1f794b
 +    result = [WeightDecl(prefix + "gate.weight", (experts, hidden), dtype)]
 +    banks = [("experts.", experts if local_experts is None else local_experts, inner)]
 +    if cfg.shared_expert_intermediate_size:
-+        result.append(WeightDecl(prefix + "shared_expert_gate.weight", (1, hidden), dtype))
++        result.append(WeightDecl(prefix + "shared_expert_gate.weight", (1, hidden), "f32" if cfg.shared_expert_fp32 else dtype))
 +        banks.append(("shared_expert.", 1, cfg.shared_expert_intermediate_size))
 +    for bank, count, width in banks:
 +        if bank == "experts.":
 +            result.append(WeightDecl(prefix + bank + "gate_up", (count, 2 * width, hidden), "i8"))
 +        for name, (out, inp) in {"gate": (width, hidden), "up": (width, hidden), "down": (hidden, width)}.items():
++            if bank == "shared_expert." and cfg.shared_expert_fp32:
++                result.append(WeightDecl(prefix + bank + name, (count, out, inp), "f32"))
++                continue
 +            if bank != "experts." or name == "down":
 +                result.append(WeightDecl(prefix + bank + name, (count, out, inp), "i8"))
 +            result.append(WeightDecl(prefix + bank + name + "_scales", (count, out), "f32"))
@@ -316,8 +323,9 @@ index 0000000..f1f794b
 +        slot = 2 * expert + half
 +    if kind == "weight_scale" and value.shape == (*target.shape, 1):
 +        value = value.squeeze(-1)
++    floating_shared = shared and target.dtype == torch.float32 and kind == "weight"
 +    if (target.shape != value.shape or
-+            (kind == "weight" and value.dtype != torch.int8) or
++            (kind == "weight" and (not value.is_floating_point() if floating_shared else value.dtype != torch.int8)) or
 +            (kind == "weight_scale" and not value.is_floating_point())):
 +        raise ValueError(f"invalid W8A8 tensor {name}: {value.dtype} {value.shape}")
 +    seen = slices.setdefault(key, set())
@@ -349,8 +357,14 @@ index 0000000..f1f794b
 +        output = group.reduce(output)
 +    if cfg.shared_expert_intermediate_size:
 +        shared = {k.removeprefix("mlp.shared_expert."): v for k, v in weights.items() if k.startswith("mlp.shared_expert.")}
-+        gate = torch.nn.functional.linear(x, weights["mlp.shared_expert_gate.weight"]).float().sigmoid()
-+        contribution, _ = catalog.call("moe.w8a8_shared@1", {"tokens": len(x), "width": x.shape[-1]},
-+                                       tokens, steps.flatten(), torch.zeros_like(ids[:, :1]), gate, active, shared)
++        if cfg.shared_expert_fp32:
++            linear = torch.nn.functional.linear
++            gate = linear(hidden, weights["mlp.shared_expert_gate.weight"]).sigmoid()
++            mid = torch.nn.functional.silu(linear(hidden, shared["gate"][0])) * linear(hidden, shared["up"][0])
++            contribution = linear(mid, shared["down"][0]) * gate
++        else:
++            gate = torch.nn.functional.linear(x, weights["mlp.shared_expert_gate.weight"]).float().sigmoid()
++            contribution, _ = catalog.call("moe.w8a8_shared@1", {"tokens": len(x), "width": x.shape[-1]},
++                                           tokens, steps.flatten(), torch.zeros_like(ids[:, :1]), gate, active, shared)
 +        output = output + contribution
 +    return output.to(x.dtype)
