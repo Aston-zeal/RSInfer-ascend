@@ -43,7 +43,7 @@ def generate(round_dir, counters, cannbot, output):
             source = Path(__file__).with_name(src).read_text(encoding="utf-8-sig")
             path.write_text(source.replace("@WIDTH@", "2560").replace("@INNER@", "640"), encoding="utf-8")
         files = {p.relative_to(stage).as_posix(): sha(p) for p in stage.rglob("*") if p.is_file()}
-        manifest = {"schema": 1, "strategy": "P71", "arch": "dav-2201", "status": "source_generated",
+        manifest: dict[str, object] = {"schema": 1, "strategy": "P71", "arch": "dav-2201", "status": "source_generated",
                     "cpu_round_sha256": sha(round_dir / "result.json"), "counters_sha256": sha(counters),
                     "cannbot_template_sha256": sha(template), "strategy_card_sha256": sha(card),
                     "torch_op": "rsinfer_ascend::p71_gate_up", "files": files}
