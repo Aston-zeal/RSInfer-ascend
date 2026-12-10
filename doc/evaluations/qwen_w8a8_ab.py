@@ -13,7 +13,22 @@ from safetensors.torch import save_file
 from w8a8_expert_replay import HERE, replay
 
 
-def prepare(case, path, pattern):
+def expert_reference(hidden, expert):
+    def quant(x):
+        scale = x.abs().max() / 127
+        scale = scale if scale > 0 else torch.tensor(1.)
+        return (x / scale).round().clamp(-127, 127), scale
+
+    def project(x, scale, name):
+        return (torch.tensor(expert[name]).float() @ x) * scale * torch.tensor(expert[name + "_scales"])
+
+    x, step = quant(hidden)
+    mid = torch.nn.functional.silu(project(x, step, "gate")) * project(x, step, "up")
+    x, step = quant(mid)
+    return project(x, step, "down")
+
+
+def prepare(case, path, pattern, top_k, normalize):
     from models.qwen38.config import Qwen3_5TextConfig
 
     experts = case["experts"]
@@ -22,7 +37,7 @@ def prepare(case, path, pattern):
     cfg = Qwen3_5TextConfig.from_hf(dict(hidden_size=2560, intermediate_size=640, vocab_size=32,
         num_hidden_layers=1, num_attention_heads=1, num_key_value_heads=1, head_dim=16, rms_norm_eps=1e-6,
         linear_num_value_heads=1, linear_num_key_heads=1, linear_key_head_dim=8, linear_value_head_dim=8,
-        linear_conv_kernel_dim=4, full_attention_interval=1, num_experts=2, num_experts_per_tok=1,
+        linear_conv_kernel_dim=4, full_attention_interval=1, num_experts=2, num_experts_per_tok=top_k, norm_topk_prob=normalize,
         moe_intermediate_size=640))
     active = [i for i, enabled in enumerate(case["active"]) if enabled and any(case["tokens"][i])]
     # Repeat nonzero active rows to the measured 14-row boundary. Router weights are constructed.
@@ -47,24 +62,19 @@ def prepare(case, path, pattern):
             tensors[key + "weight_scale"] = scales
     save_file(tensors, str(path))
     # Independent small-dimensional oracle; never reads the packed loader output.
-    ids = (hidden[:, axis] < 0).long()
+    first = (hidden[:, axis] < 0).long()
+    ids = torch.stack([first, 1 - first], dim=1)[:, :top_k]
+    # For two logits (+x, -x), the winner's probability is sigmoid(2 * abs(x)).
+    winner = torch.sigmoid(2 * hidden[:, axis].abs().double())
+    probabilities = torch.stack([winner, 1 - winner], dim=1)[:, :top_k]
+    if normalize:
+        probabilities = probabilities / probabilities.sum(dim=1, keepdim=True)
+    probabilities = probabilities.float()
     expected = torch.zeros_like(hidden)
-    for row, idx in enumerate(ids.tolist()):
-        expert = experts[idx]
-
-        def quant(x):
-            scale = x.abs().max() / 127
-            scale = scale if scale > 0 else torch.tensor(1.)
-            return (x / scale).round().clamp(-127, 127), scale
-
-        def project(x, scale, name):
-            return (torch.tensor(expert[name]).float() @ x) * scale * torch.tensor(expert[name + "_scales"])
-
-        x, step = quant(hidden[row, :2])
-        mid = torch.nn.functional.silu(project(x, step, "gate")) * project(x, step, "up")
-        x, step = quant(mid)
-        expected[row, :2] = project(x, step, "down")
-    return cfg, hidden, ids, expected
+    for row, choices in enumerate(ids.tolist()):
+        for slot, idx in enumerate(choices):
+            expected[row, :2] += probabilities[row, slot] * expert_reference(hidden[row, :2], experts[idx])
+    return cfg, hidden, ids, probabilities, expected
 
 
 def main():
@@ -73,6 +83,9 @@ def main():
     parser.add_argument("result", type=Path)
     parser.add_argument("--model-units", required=True, type=Path, help="patched qwen38 package units directory")
     parser.add_argument("--pattern", choices=["balanced", "skewed"], required=True)
+    parser.add_argument("--top-k", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--normalize", action=argparse.BooleanOptionalAction, default=True,
+                        help="renormalize the selected expert probabilities")
     parser.add_argument("--device", choices=["cpu", "npu"], default="cpu")
     parser.add_argument("--p71-library", type=Path)
     args = parser.parse_args()
@@ -83,13 +96,14 @@ def main():
     case = json.loads(args.fixture.read_bytes())
     with TemporaryDirectory() as tmp:
         checkpoint = Path(tmp) / "layer.safetensors"
-        cfg, hidden, ids, expected = prepare(case, checkpoint, args.pattern)
+        cfg, hidden, ids, probabilities, expected = prepare(case, checkpoint, args.pattern, args.top_k, args.normalize)
         def inputs(_, path, device):
             copyfile(checkpoint, path)
             return SimpleNamespace(cfg=cfg, hidden=hidden.to(device))
 
         report = {"fixture_sha256": hashlib.sha256(args.fixture.read_bytes()).hexdigest(),
                   "checkpoint_sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
+                  "top_k": args.top_k, "normalize": args.normalize,
                   "device": args.device, "pattern": args.pattern, "shape": list(hidden.shape), "arms": {}}
         for arm in ("baseline", "candidate"):
             candidate = arm == "candidate"
@@ -100,8 +114,9 @@ def main():
                             cpu_p71=candidate and not npu, inputs=inputs, model_unit=HERE / "qwen_w8a8_layer")
             observed = torch.tensor(result.pop("outputs"))
             torch.testing.assert_close(observed, expected, rtol=1e-6, atol=1e-6)
-            assert result["expert_ids"] == ids[:, None].tolist()
-            assert result["tokens_per_expert"] == ids.bincount(minlength=2).tolist()
+            torch.testing.assert_close(torch.tensor(result["route_probabilities"]), probabilities, rtol=1e-6, atol=1e-6)
+            assert result["expert_ids"] == ids.tolist()
+            assert result["tokens_per_expert"] == ids.flatten().bincount(minlength=2).tolist()
             assert result["worker"]["sampled_tokens"] == expected.argmax(-1).tolist()
             report["arms"][arm] = {**result, "max_abs_error": float((observed - expected).abs().max())}
             if candidate:
