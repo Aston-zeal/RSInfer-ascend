@@ -11,6 +11,60 @@ index 80d947a..b05f832 100644
  archs = []
  python_packages = []
  
+diff --git a/packages/models/qwen38/recipe.py b/packages/models/qwen38/recipe.py
+index 5860882..eb9eec3 100644
+--- a/packages/models/qwen38/recipe.py
++++ b/packages/models/qwen38/recipe.py
+@@ -10,6 +10,7 @@ A recipe is what ``rsinfer`` knows about one model family: ``matches`` a ``confi
+ from __future__ import annotations
+ 
+ import argparse
++import uuid
+ import json
+ import shutil
+ import sys
+@@ -35,6 +36,7 @@ def matches(cfg: dict[str, Any]) -> bool:
+ 
+ 
+ def add_arguments(group: argparse._ArgumentGroup) -> None:
++    group.add_argument("--qwen-expert-parallel", action="store_true", help="Shard routed experts over the assigned ranks")
+     if "--ssm-dtype" not in getattr(group, "_option_string_actions", {}):
+         group.add_argument("--ssm-dtype", default="auto", help="state.gdn.ssm_dtype (SGLang's --mamba-ssm-dtype)")
+     group.add_argument("--conv-dtype", default="bf16", help="state.gdn.conv_dtype (SGLANG_MAMBA_CONV_DTYPE); f32 to "
+@@ -49,7 +51,19 @@ def config(args: argparse.Namespace, cfg: dict[str, Any], model: Path) -> dict[s
+     from models.qwen38.unit import states
+ 
+     decls = states(Qwen3_5TextConfig.from_hf(cfg), args.dtype, args.page_size)
+-    return {"alloc.states": msgspec.json.decode(msgspec.json.encode(decls)), "model.dtype": args.dtype,
++    ep = {}
++    if getattr(args, "qwen_expert_parallel", False):
++        ranks = len(args.rank_gpus)
++        if ranks < 2 or ranks > text_config(cfg).get("num_experts", 0):
++            raise ValueError("expert-parallel rank count must be between 2 and num_experts")
++        if args.device != "cpu" and len(set(args.rank_gpus)) != ranks:
++            raise ValueError("each expert-parallel rank needs a separate device")
++        meet = args.run.resolve() / "comm"
++        meet.mkdir(parents=True, exist_ok=True)
++        ep = {"qwen.expert_parallel": True, "comm.size": ranks, "sched.domains": 1,
++              "comm.rendezvous": (meet / uuid.uuid4().hex).as_uri(),
++              "comm.device_backend": {"cpu": "gloo", "cuda": "nccl", "npu": "hccl"}[args.device]}
++    return {**ep, "alloc.states": msgspec.json.decode(msgspec.json.encode(decls)), "model.dtype": args.dtype,
+             "state.gdn.ssm_dtype": args.ssm_dtype, "state.gdn.conv_dtype": args.conv_dtype,
+             **({"model.hf_config": cfg} if args.layers else {"model.path": str(model)})}
+ 
+diff --git a/packages/models/qwen38/tests/_worker_support.py b/packages/models/qwen38/tests/_worker_support.py
+index 7b4f40e..3ea793b 100644
+--- a/packages/models/qwen38/tests/_worker_support.py
++++ b/packages/models/qwen38/tests/_worker_support.py
+@@ -26,7 +26,7 @@ from unit.runtime import ProcessPlan, UnitRuntime, UnitSpec
+ from tests.units.support.engine_tree import assembled_engine
+ 
+ ENGINE = assembled_engine()
+-WORKER_UNITS = ("core.kernels", "kernels.reference", "kernels.torch_graph", "kernels.triton", "kernels.flashinfer",
++WORKER_UNITS = ("worker.comm", "core.kernels", "kernels.reference", "kernels.torch_graph", "kernels.triton", "kernels.flashinfer",
+                 "kernels.cuda", "core.state.weights", "core.state.holder", "state.kv_paged",
+                 "state.gdn_slots",
+                 "worker.batch", "layers.linear", "layers.embedding", "layers.norm", "layers.rope",
 diff --git a/packages/models/qwen38/units/models/qwen38/config.py b/packages/models/qwen38/units/models/qwen38/config.py
 index 3db7b97..ea4ed87 100644
 --- a/packages/models/qwen38/units/models/qwen38/config.py
@@ -44,7 +98,7 @@ index 3db7b97..ea4ed87 100644
              num_hidden_layers=d["num_hidden_layers"], num_attention_heads=d["num_attention_heads"],
              num_key_value_heads=d["num_key_value_heads"],
 diff --git a/packages/models/qwen38/units/models/qwen38/unit.py b/packages/models/qwen38/units/models/qwen38/unit.py
-index c20e610..4576294 100644
+index c20e610..1889096 100644
 --- a/packages/models/qwen38/units/models/qwen38/unit.py
 +++ b/packages/models/qwen38/units/models/qwen38/unit.py
 @@ -28,6 +28,7 @@ import torch
@@ -55,6 +109,15 @@ index c20e610..4576294 100644
  from models.qwen38.config import Dims, Qwen3_5TextConfig
  
  # (param_name, shard_name, shard_id)
+@@ -73,7 +74,7 @@ def mtp_params(cfg: Qwen3_5TextConfig, dtype: str) -> list[WeightDecl]:
+             WeightDecl("mtp.norm.weight", (h,), dtype)]
+ 
+ 
+-def params(cfg: Qwen3_5TextConfig, dtype: str) -> list[WeightDecl]:
++def params(cfg: Qwen3_5TextConfig, dtype: str, local_experts: int | None = None) -> list[WeightDecl]:
+     """The parameters of SGLang's ``Qwen3_5ForCausalLM``, by its names. ``A_log`` is fp32 there."""
+     d = Dims.of(cfg)
+     h = cfg.hidden_size
 @@ -97,9 +98,12 @@ def params(cfg: Qwen3_5TextConfig, dtype: str) -> list[WeightDecl]:
                      w(p + "linear_attn.dt_bias", nv), w(p + "linear_attn.A_log", nv, fmt="f32"),
                      w(p + "linear_attn.norm.weight", cfg.linear_value_head_dim),
@@ -63,7 +126,7 @@ index c20e610..4576294 100644
 -                w(p + "mlp.down_proj.weight", h, cfg.intermediate_size),
 -                w(p + "input_layernorm.weight", h), w(p + "post_attention_layernorm.weight", h)]
 +        if cfg.num_experts:
-+            out += w8a8.declarations(cfg, dtype, p + "mlp.")
++            out += w8a8.declarations(cfg, dtype, p + "mlp.", local_experts)
 +        else:
 +            out += [w(p + "mlp.gate_up_proj.weight", 2 * cfg.intermediate_size, h),
 +                    w(p + "mlp.down_proj.weight", h, cfg.intermediate_size)]
@@ -71,7 +134,15 @@ index c20e610..4576294 100644
      out.append(w("model.norm.weight", h))
      if not cfg.tie_word_embeddings:
          out.append(w("lm_head.weight", cfg.vocab_size, h))
-@@ -150,6 +154,7 @@ class Qwen3_5ForCausalLM:
+@@ -145,17 +149,32 @@ class Qwen3_5ForCausalLM:
+     """``model@1``; with ``draft_tokens`` (speculation on, doc/specs/mtp.md) also the draft model, its
+     MTP layer (``DraftModel``)."""
+ 
++    expert_group: Any = None
++    expert_start = 0
++
+     def __init__(self, cfg: Qwen3_5TextConfig, dtype: str, page_size: int, services: Mapping[str, Any],
+                  state_dtypes: Mapping[str, str] | None = None, *, draft_tokens: int = 0, lanes: int = 0) -> None:
          self.cfg, self.dims = cfg, Dims.of(cfg)
          s = services
          self.weights, self.kv, self.gdn_states = s["state.weights@1"], s["state.kv.paged@1"], s["state.gdn.slots@1"]
@@ -79,7 +150,35 @@ index c20e610..4576294 100644
          self.holder = s["state.holder@1"]
          self.linear, self.embedding, self.norm = s["layers.linear@1"], s["layers.embedding@1"], s["layers.norm@1"]
          self.rope, self.act, self.attn, self.gdn = (s["layers.rope@1"], s["layers.activation@1"], s["layers.attn@1"],
-@@ -220,6 +225,7 @@ class Qwen3_5ForCausalLM:
+                                                     s["layers.gdn@1"])
+         decls = states(cfg, dtype, page_size, **(state_dtypes or {}))
+-        weights = params(cfg, dtype)
++        self.expert_group = s.get("comm.group@1")
++        if self.expert_group is not None and self.expert_group.size == 1:
++            self.expert_group = None
++        local_experts = cfg.num_experts
++        if self.expert_group is not None:
++            group = self.expert_group
++            if not cfg.num_experts or group.size > cfg.num_experts:
++                raise ValueError("expert parallelism requires at least one routed expert per rank")
++            self.expert_start = cfg.num_experts * group.rank // group.size
++            local_experts = cfg.num_experts * (group.rank + 1) // group.size - self.expert_start
++        self.expert_end = self.expert_start + local_experts
++        weights = params(cfg, dtype, local_experts)
+         self.draft_tokens, self.lanes = draft_tokens, lanes
+         self._dtype = dtype
+         if draft_tokens:  # the draft model's one attention layer keeps its KV in the same pages
+@@ -216,10 +235,17 @@ class Qwen3_5ForCausalLM:
+ 
+     # -------------------------------------------------------------- weights
+ 
++    def wants_weight(self, name: str) -> bool:
++        if self.expert_group is None:
++            return True
++        key = w8a8.EXPERT_KEY.fullmatch(name)
++        return key is None or self.expert_start <= int(key.group(2)) < self.expert_end
++
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]], params_dict: Mapping[str, torch.Tensor]
                       ) -> set[str]:
          """``Qwen3_5ForCausalLM.load_weights`` with TP1's weight loaders."""
          loaded_params: set[str] = set()
@@ -87,16 +186,16 @@ index c20e610..4576294 100644
          for name, loaded_weight in weights:
              if "rotary_emb.inv_freq" in name:
                  continue
-@@ -232,6 +238,8 @@ class Qwen3_5ForCausalLM:
+@@ -232,6 +258,8 @@ class Qwen3_5ForCausalLM:
              if ".self_attn." in name:
                  name = name.replace(".self_attn", "")
  
-+            if self.cfg.num_experts and w8a8.load_expert(name, loaded_weight, params_dict, slices):
++            if self.cfg.num_experts and w8a8.load_expert(name, loaded_weight, params_dict, slices, self.expert_start):
 +                continue
              for param_name, weight_name, shard_id in STACKED_PARAMS_MAPPING:
                  if weight_name not in name:
                      continue
-@@ -247,6 +255,10 @@ class Qwen3_5ForCausalLM:
+@@ -247,6 +275,10 @@ class Qwen3_5ForCausalLM:
                      continue
                  default_weight_loader(params_dict[name], loaded_weight)
              loaded_params.add(name)
@@ -107,16 +206,16 @@ index c20e610..4576294 100644
          return loaded_params
  
      def output_sizes(self, name: str) -> list[int]:
-@@ -347,6 +359,8 @@ class Qwen3_5ForCausalLM:
+@@ -347,6 +379,8 @@ class Qwen3_5ForCausalLM:
  
      def mlp(self, x: torch.Tensor, w: Mapping[str, torch.Tensor]) -> torch.Tensor:
          """``Qwen2MoeMLP``: ``gate_up_proj``, ``SiluAndMul``, ``down_proj``."""
 +        if "mlp.gate.weight" in w:
-+            return w8a8.forward(self.catalog, self.cfg, x, w)
++            return w8a8.forward(self.catalog, self.cfg, x, w, self.expert_group, self.expert_start)
          gate_up = self.linear.forward(x, w["mlp.gate_up_proj.weight"])
          return self.linear.forward(self.act.silu_and_mul(gate_up), w["mlp.down_proj.weight"])
  
-@@ -415,7 +429,7 @@ def hf_config(path: str, inline: dict[str, Any]) -> dict[str, Any]:
+@@ -415,13 +449,18 @@ def hf_config(path: str, inline: dict[str, Any]) -> dict[str, Any]:
  
  
  class Unit:
@@ -125,25 +224,44 @@ index c20e610..4576294 100644
                  "layers.embedding@1", "layers.norm@1", "layers.rope@1", "layers.activation@1", "layers.attn@1",
                  "layers.gdn@1")
  
+     def __init__(self, ctx: Any, config: Any) -> None:
+         cfg = Qwen3_5TextConfig.from_hf(hf_config(config["model.path"], dict(config["model.hf_config"])))
+         services = {name: ctx.use(name) for name in self.SERVICES}
++        if config["qwen.expert_parallel"]:
++            group = ctx.use("comm.group@1")
++            if config["sched.domains"] != 1 or group.size < 2:
++                raise ValueError("expert-parallel Qwen needs one scheduler domain and a multi-rank communicator")
++            services["comm.group@1"] = group
+         dtype = config["model.dtype"]
+         state_dtypes = {
+             "kv_dtype": state_dtype("state.kv.dtype", config["state.kv.dtype"], dtype),
 diff --git a/packages/models/qwen38/units/models/qwen38/unit.toml b/packages/models/qwen38/units/models/qwen38/unit.toml
-index e3c46e3..256214e 100644
+index e3c46e3..ecfd6dc 100644
 --- a/packages/models/qwen38/units/models/qwen38/unit.toml
 +++ b/packages/models/qwen38/units/models/qwen38/unit.toml
-@@ -8,7 +8,7 @@ entry = "models.qwen38.unit:Unit"
+@@ -8,11 +8,14 @@ entry = "models.qwen38.unit:Unit"
  services = ["model@1"]
  
  [requires]
 -services = ["state.weights@1", "state.holder@1", "state.kv.paged@1", "state.gdn.slots@1", "layers.linear@1", "layers.embedding@1",
-+services = ["kernels.catalog@1", "state.weights@1", "state.holder@1", "state.kv.paged@1", "state.gdn.slots@1", "layers.linear@1", "layers.embedding@1",
++services = ["comm.group@1", "kernels.catalog@1", "state.weights@1", "state.holder@1", "state.kv.paged@1", "state.gdn.slots@1", "layers.linear@1", "layers.embedding@1",
              "layers.norm@1", "layers.rope@1", "layers.activation@1", "layers.attn@1", "layers.gdn@1"]
  
  [reads]
+-config = ["model.path", "model.hf_config", "model.dtype",
++config = ["sched.domains", "model.path", "model.hf_config", "model.dtype",
+           "state.kv.page_size", "state.kv.dtype", "state.gdn.conv_dtype", "state.gdn.ssm_dtype",
+           # speculation: the MTP layer as the draft model (doc/specs/mtp.md)
+           "spec.algorithm", "spec.num_draft_tokens", "batch.max_rows"]
++
++[config]
++"qwen.expert_parallel" = {type="bool", default=false, binding="startup", doc="Shard routed experts across a single scheduling domain."}
 diff --git a/packages/models/qwen38/units/models/qwen38/w8a8.py b/packages/models/qwen38/units/models/qwen38/w8a8.py
 new file mode 100644
-index 0000000..30756d5
+index 0000000..adcee6b
 --- /dev/null
 +++ b/packages/models/qwen38/units/models/qwen38/w8a8.py
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,80 @@
 +"""Single-rank routed SwiGLU experts with dynamic symmetric activation quantization."""
 +import re
 +
@@ -152,10 +270,10 @@ index 0000000..30756d5
 +from core.contracts.model import WeightDecl
 +
 +
-+def declarations(cfg, dtype, prefix):
++def declarations(cfg, dtype, prefix, local_experts=None):
 +    experts, hidden, inner = cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size
 +    result = [WeightDecl(prefix + "gate.weight", (experts, hidden), dtype)]
-+    banks = [("experts.", experts, inner)]
++    banks = [("experts.", experts if local_experts is None else local_experts, inner)]
 +    if cfg.shared_expert_intermediate_size:
 +        result.append(WeightDecl(prefix + "shared_expert_gate.weight", (1, hidden), dtype))
 +        banks.append(("shared_expert.", 1, cfg.shared_expert_intermediate_size))
@@ -169,7 +287,7 @@ index 0000000..30756d5
 +EXPERT_KEY = re.compile(r"(.+\.mlp\.experts\.)(\d+)\.(gate|up|down)_proj\.(weight|weight_scale)")
 +
 +
-+def load_expert(name, value, tensors, slices):
++def load_expert(name, value, tensors, slices, start=0):
 +    # Store the singleton shared bank with the same axes as the routed bank.
 +    shared = ".mlp.shared_expert." in name
 +    match = EXPERT_KEY.fullmatch(name.replace(".mlp.shared_expert.", ".mlp.experts.0.") if shared else name)
@@ -181,7 +299,9 @@ index 0000000..30756d5
 +    key = prefix + projection + ("_scales" if kind == "weight_scale" else "")
 +    if key not in tensors:
 +        return False
-+    expert = int(index)
++    expert = int(index) - (0 if shared else start)
++    if not 0 <= expert < len(tensors[key]):
++        raise ValueError(f"expert index outside this rank: {name}")
 +    target = tensors[key][expert]
 +    if kind == "weight_scale" and value.shape == (*target.shape, 1):
 +        value = value.squeeze(-1)
@@ -197,7 +317,7 @@ index 0000000..30756d5
 +    return True
 +
 +
-+def forward(catalog, cfg, x, weights):
++def forward(catalog, cfg, x, weights, group=None, start=0):
 +    logits = torch.nn.functional.linear(x, weights["mlp.gate.weight"])
 +    probs, ids = logits.float().softmax(-1).topk(cfg.num_experts_per_tok, dim=-1)
 +    if cfg.norm_topk_prob:
@@ -208,8 +328,13 @@ index 0000000..30756d5
 +    tokens = (hidden / steps).round().clamp(-127, 127).to(torch.int8)
 +    active = torch.ones(x.shape[0], device=x.device, dtype=torch.bool)
 +    experts = {k.removeprefix("mlp.experts."): v for k, v in weights.items() if k.startswith("mlp.experts.")}
++    if group is not None:
++        local = ids - start
++        ids = torch.where((local >= 0) & (local < len(experts["gate"])), local, -1)
 +    output, _ = catalog.call("moe.w8a8_experts@1", {"tokens": len(x), "width": x.shape[-1]},
 +                             tokens, steps.flatten(), ids, probs, active, experts)
++    if group is not None:
++        output = group.reduce(output)
 +    if cfg.shared_expert_intermediate_size:
 +        shared = {k.removeprefix("mlp.shared_expert."): v for k, v in weights.items() if k.startswith("mlp.shared_expert.")}
 +        gate = torch.nn.functional.linear(x, weights["mlp.shared_expert_gate.weight"]).float().sigmoid()

@@ -65,4 +65,4 @@ jobs:
           git -C upstream-packages apply "$PWD/deploy/packages/kernels-w8a8/p71/qwen38-w8a8.patch" "$PWD/deploy/packages/qwen-eager-dependencies.patch"
           uv run python deploy/rsinfer.py pkg install qwen38 ./deploy/packages/kernels-w8a8 --registry upstream-packages/packages --device npu --mode copy --offline --no-recommends -w "$RUNNER_TEMP/qwen-ws"
       - name: Check full-model logits, caches and HTTP serving on CPU
-        run: uv run python doc/evaluations/qwen_eager_acceptance.py "$RUNNER_TEMP/qwen-ws" "$RUNNER_TEMP/qwen-result" --http-port 18880
+        run: uv run python doc/evaluations/qwen_eager_acceptance.py "$RUNNER_TEMP/qwen-ws" "$RUNNER_TEMP/qwen-result" --http-port 18880 --ep-pair

@@ -57,7 +57,10 @@ def main():
     cli.add_argument("output", type=Path, help="new output directory")
     cli.add_argument("--device", choices=("cpu", "npu"), default="cpu")
     cli.add_argument("--http-port", type=int, help="also check the Linux serve CLI and completions endpoint")
+    cli.add_argument("--ep-pair", action="store_true", help="also serve on two ranks with expert sharding and MTP")
     args = cli.parse_args()
+    if args.ep_pair and not args.http_port:
+        cli.error("--ep-pair requires --http-port")
     ws, out = args.workspace.resolve(), args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     engine = ws / "engine"
@@ -180,11 +183,12 @@ def main():
         run = out / "run"
         command = [sys.executable, str(ROOT / "deploy/rsinfer.py")]
         try:
-            subprocess.run(command + ["serve", str(checkpoint), "-w", str(ws), "--device", args.device,
+            serve_args = ["serve", str(checkpoint), "-w", str(ws), "--device", args.device,
                 "--run", str(run), "--port", str(args.http_port), "--name", "qwen-check", "--dtype", "f32",
                 "--conv-dtype", "f32", "--max-context", "64", "--max-rows", "2", "--page-size", "4",
                 "--cpu-bytes", "4194304", "--max-slots", "6", "--set", "state.kv.pages=32",
-                "--timeout", "120", "--detach"], check=True)
+                "--timeout", "120", "--detach"]
+            subprocess.run(command + serve_args, check=True)
             body = dict(model="qwen-check", prompt=text, temperature=0, max_tokens=len(expected_ids), ignore_eos=True)
             req = Request(f"http://127.0.0.1:{args.http_port}/v1/completions", data=json.dumps(body).encode(),
                           headers={"Content-Type": "application/json"})
@@ -229,6 +233,21 @@ def main():
                                              restored=restored, awake=awake)
         finally:
             subprocess.run(command + ["stop", "--run", str(run)], check=True)
+        if args.ep_pair:
+            ep_run = out / "ep-run"
+            ep_args = list(serve_args)
+            ep_args[ep_args.index(str(run))] = str(ep_run)
+            placement = ["--ranks", "2"] if args.device == "cpu" else ["--gpus", "0,1"]
+            try:
+                subprocess.run(command + ep_args + placement + ["--qwen-expert-parallel",
+                               "--speculative-algorithm", "eagle", "--speculative-num-steps", "2",
+                               "--speculative-num-draft-tokens", "3"], check=True)
+                settings = json.loads((ep_run / "config.json").read_bytes())
+                assert settings["qwen.expert_parallel"] and settings["comm.size"] == 2 and settings["sched.domains"] == 1
+                assert settings["comm.device_backend"] == ("hccl" if args.device == "npu" else "gloo")
+                _, report["ep_http_text"] = check_request()
+            finally:
+                subprocess.run(command + ["stop", "--run", str(ep_run)], check=True)
     (out / "result.json").write_text(json.dumps(report, indent=2))
     print(json.dumps(report))
 
