@@ -231,8 +231,13 @@ def gmm_experts(tokens, scales, expert_ids, probabilities, active, weights, *, h
         rows, slots, assigned, ends, inverse = plan
         contributions = grouped_contributions(tokens, scales, probabilities, weights, rows, slots, assigned, ends)
         values = torch.cat((contributions, contributions.new_zeros((1, tokens.size(1)))))
-        for indices in inverse.unbind(1):
-            output += values[indices]
+        # Bound the FP32 gather to 4 MiB and preserve the reference addition order.
+        if inverse.numel() * tokens.size(1) <= 1024 * 1024:
+            for contribution in values[inverse].unbind(1):
+                output += contribution
+        else:
+            for indices in inverse.unbind(1):
+                output += values[indices]
         return output, counts
     ids = torch.where(active[:, None], expert_ids, -1)
     if ((ids < -1) | (ids >= experts)).any():
