@@ -144,8 +144,8 @@ def replay(case, backend, units_root=UNITS, expected_solution=None, p71_library=
 
             def run_step(step, requested):
                 with runtime.lookup("kernels.catalog@1").recording() as used:
-                    epoch = loop.step()
-                    loop.quiesce()
+                    loop.step()
+                    epoch = loop.quiesce()
                 results = [r for r in streams.results if (r.schema, r.rank, r.epoch) == (STEP_RESULT, 0, step)]
                 if epoch != step or len(results) != 1:
                     raise RuntimeError("worker failed to complete the expert decode step")
