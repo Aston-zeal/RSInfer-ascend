@@ -58,7 +58,15 @@ def main():
     cli.add_argument("--device", choices=("cpu", "npu"), default="cpu")
     cli.add_argument("--http-port", type=int, help="also check the Linux serve CLI and completions endpoint")
     cli.add_argument("--ep-pair", action="store_true", help="also serve on two ranks with expert sharding and MTP")
+    cli.add_argument("--ep-devices", help="two assigned physical NPU IDs, e.g. 2,3; defaults to ASCEND_RT_VISIBLE_DEVICES")
     args = cli.parse_args()
+    pair_devices = args.ep_devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "")
+    if args.ep_pair and args.device == "npu":
+        ids = pair_devices.split(",")
+        if len(ids) != 2 or not all(i.isdigit() for i in ids) or int(ids[0]) == int(ids[1]):
+            cli.error("set --ep-devices to two distinct physical NPU IDs")
+    elif args.ep_devices:
+        cli.error("--ep-devices requires --device npu and --ep-pair")
     if args.ep_pair and not args.http_port:
         cli.error("--ep-pair requires --http-port")
     ws, out = args.workspace.resolve(), args.output.resolve()
@@ -155,13 +163,15 @@ def main():
             # Reserve enough pages for all speculation, including discarded draft positions.
             request.pages = list(range((len(prompt) + len(expected_ids) + depth + driver.page_size - 1) // driver.page_size))
             executor = worker.service("executor@1")
-            tokens, counts = [], []
+            tokens, counts, device_us = [], [], []
             while len(tokens) < len(expected_ids):
                 prefill = not counts
                 count = len(prompt) if prefill else 1
                 delta, plan, state = driver.records({0: count})
                 step = executor.submit(len(counts) + 1, delta, replace(plan, draft_tokens=depth, next_tokens=Column.of("i64", [-1])), state)
                 sampled = step.finish()
+                if not prefill and platform is not None:
+                    device_us.append(step.stats().device_us)
                 block = list(sampled.tokens.values())
                 assert list(sampled.counts.values()) == [len(block)] and 1 <= len(block) <= depth
                 if not prefill:
@@ -175,7 +185,7 @@ def main():
             assert tokens[:len(expected_ids)] == expected_ids
             assert 1 in counts[1:] and max(counts[1:]) > 1, counts
             report["mtp"].append({"verify_width": depth, "accepted_per_decode": counts[1:],
-                                  "tokens": tokens[:len(expected_ids)]})
+                                  "tokens": tokens[:len(expected_ids)], "decode_device_us": device_us})
         finally:
             worker.close()
 
@@ -237,7 +247,7 @@ def main():
             ep_run = out / "ep-run"
             ep_args = list(serve_args)
             ep_args[ep_args.index(str(run))] = str(ep_run)
-            placement = ["--ranks", "2"] if args.device == "cpu" else ["--gpus", "0,1"]
+            placement = ["--ranks", "2"] if args.device == "cpu" else ["--gpus", pair_devices]
             try:
                 subprocess.run(command + ep_args + placement + ["--qwen-expert-parallel",
                                "--speculative-algorithm", "eagle", "--speculative-num-steps", "2",

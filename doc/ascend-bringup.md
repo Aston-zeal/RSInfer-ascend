@@ -92,3 +92,7 @@ OMP_NUM_THREADS=1 python doc/evaluations/qwen_eager_acceptance.py ./ws-qwen ./cp
 Linux 上 `--http-port` 会启动实际的本机 HTTP 服务并在验收后停止。Windows 可省略该参数运行整模 worker 验收。脚本生成四层小权重，覆盖三层 GDN、一层 paged attention 和每层两个路由专家及一个不同宽度的门控 W8A8 共享专家。它以 HF 的 CPU 模型和独立逐专家计算为参考，对照整段及分块 prefill 之后连续 decode 的 logits、token 及使用中的缓存。结果写入新目录的 result.json。在已配置的 NPU 环境，对同一命令添加 `--device npu` 并给一个新的结果目录，验收原生 NPU 专家路径；P71 专项验收仍使用上节的 2560/640 形状。
 
 HTTP 验收会应用等价的算子修改，在候选初始化中注入失败，再恢复原包、执行 sleep/wake，逐次请求对照 HF 输出和服务标识。整模 worker 还用同一 checkpoint 对照 MTP 验证宽度 2、3 与普通贪心解码。固定合成草稿权重用于覆盖单 token 提交和多 token 提交，接受率仅用于检查执行路径。
+
+双 rank 验收可附加 `--ep-pair`，NPU 上通过 `--ep-devices` 指定当前分配的两个物理 die ID。它以同一份权重开启 `serve --qwen-expert-parallel` 和 MTP，经 HTTP 再次校验输出。一个调度域向两个 rank 提交相同输入，各 rank 在加载阶段只读取并分配自己的路由专家，算完局部输出后以 FP32 求和，共享专家在每个 rank 独立计算。CPU 使用 Gloo，NPU 使用 HCCL。这条路径用于检查专家切分、合并和 token 一致性；生产分组 TP/DP、异步 all-to-all dispatch 及计算通信重叠仍需单独适配。
+
+NPU 结果中的 `decode_device_us` 使用 stream event 记录每个 MTP 验证步的设备时间。小模型的数值验收使用构造权重，不能代替生产请求的 TTFT、TPOT、吞吐和精度评测。
