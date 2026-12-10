@@ -273,6 +273,37 @@ def skip_routed(tokens, scales, expert_ids, probabilities, active, weights):
     return torch.zeros_like(tokens, dtype=torch.float32), [0] * weights["gate"].shape[0]
 
 
+def cloud_gdn_decode(mixed_qkv, a, b, A_log, dt_bias, scale, ssm_states, cache_indices,
+                     num_v_heads, head_v_dim, *, catalog):
+    """Single-token decode for the validated BF16 cloud v2 layouts."""
+    batch = mixed_qkv.shape[0]
+    nk = num_v_heads // 3
+    eligible = (
+        mixed_qkv.device.type == "npu" and mixed_qkv.dtype == a.dtype == b.dtype == torch.bfloat16
+        and A_log.dtype == dt_bias.dtype == ssm_states.dtype == torch.float32
+        and num_v_heads in (12, 48) and head_v_dim == 128 and scale == 128 ** -0.5
+        and 1 <= batch <= 14 and mixed_qkv.shape == (batch, (2 * nk + num_v_heads) * 128)
+        and ssm_states.shape[1:] == (num_v_heads, 128, 128) and ssm_states.is_contiguous()
+        and cache_indices.shape == (batch,) and cache_indices.dtype in (torch.int32, torch.int64)
+    )
+    if eligible:
+        slots = cache_indices.tolist()
+        eligible = len(set(slots)) == batch and min(slots) >= 0 and max(slots) < len(ssm_states)
+    if not eligible:
+        reference = catalog.resolve("reference.gdn.packed_decode@1")
+        return reference(
+            mixed_qkv, a, b, A_log, dt_bias, scale, ssm_states, cache_indices, num_v_heads, head_v_dim)
+
+    from cloud_ops_turbo import cloud_recurrent_gated_delta_rule_v2
+    g = -A_log.exp() * torch.nn.functional.softplus(a.float() + dt_bias)
+    # V2 takes one length per active sequence, including when batch > 1.
+    lengths = torch.ones(batch, dtype=torch.int32, device=mixed_qkv.device)
+    out = cloud_recurrent_gated_delta_rule_v2(
+        mixed_qkv.contiguous(), ssm_states, b.sigmoid().contiguous(), lengths,
+        cache_indices.to(torch.int32).contiguous(), g.contiguous(), nk, num_v_heads, scale)
+    return out.reshape(1, batch, num_v_heads, head_v_dim)
+
+
 class Unit:
     def __init__(self, ctx, config):
         name = "moe.w8a8_experts@1"
@@ -288,6 +319,13 @@ class Unit:
         if mode not in ("auto", "baseline", "p71", "skip_routed", "packed", "grouped", "gmm", "planned"):
             raise ValueError(f"unknown w8a8.p71_mode: {mode}")
         npu = any("npu" in dev.capabilities for dev in ctx.platform.devices())
+        if npu and config.get("gdn.cloud_v2"):
+            from cloud_ops_turbo import cloud_recurrent_gated_delta_rule_v2
+            if not callable(cloud_recurrent_gated_delta_rule_v2):
+                raise RuntimeError("gdn.cloud_v2 requires cloud_recurrent_gated_delta_rule_v2")
+            register(Implementation(Solution("ascend.cloud_gdn_v2", "gdn.packed_decode@1",
+                                             __name__ + ":cloud_gdn_decode", requires=["npu"]),
+                                    partial(cloud_gdn_decode, catalog=ctx.use("kernels.catalog@1"))))
         cpu_candidate = config["w8a8.cpu_p71_replay"]
         path = config["w8a8.p71_library"]
         if mode == "p71" and not (path if npu else cpu_candidate):
