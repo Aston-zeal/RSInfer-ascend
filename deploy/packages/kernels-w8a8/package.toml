@@ -9,7 +9,7 @@ python = ">=3.12"
 devices = ["cpu", "npu"]
 
 [provides]
-capabilities = ["moe.w8a8_experts@1"]
+capabilities = ["moe.w8a8_experts@1", "moe.w8a8_shared@1"]
 
 [entry]
 units_root = "units"

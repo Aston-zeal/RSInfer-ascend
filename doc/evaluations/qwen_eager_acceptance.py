@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -18,11 +19,14 @@ class ReferenceExperts(torch.nn.Module):
     def __init__(self, width, inner, generator):
         super().__init__()
         self.router = torch.randn(2, width, generator=generator) * 0.1
+        self.shared_gate = torch.randn(1, width, generator=generator) * 0.1
         self.weights = {}
-        for i in range(2):
+        for i in range(3):
             for name in ("gate", "up", "down"):
-                shape = (width, inner) if name == "down" else (inner, width)
-                key = f"experts.{i}.{name}_proj."
+                channels = inner if i < 2 else inner * 2
+                shape = (width, channels) if name == "down" else (channels, width)
+                bank = f"experts.{i}" if i < 2 else "shared_expert"
+                key = f"{bank}.{name}_proj."
                 self.weights[key + "weight"] = torch.randint(-16, 17, shape, dtype=torch.int8, generator=generator)
                 self.weights[key + "weight_scale"] = 0.01 * (1 + torch.rand(shape[0], generator=generator))
 
@@ -30,12 +34,14 @@ class ReferenceExperts(torch.nn.Module):
         result = []
         for x in hidden.flatten(0, -2):
             probs = (self.router @ x).softmax(0)
+            probs = torch.cat((probs, (self.shared_gate @ x).sigmoid()))
             combined = torch.zeros_like(x)
             for expert, probability in enumerate(probs):
                 def project(value, name):
                     scale = value.abs().max() / 127
                     scale = torch.where(scale == 0, 1., scale)
-                    key = f"experts.{expert}.{name}_proj."
+                    bank = f"experts.{expert}" if expert < 2 else "shared_expert"
+                    key = f"{bank}.{name}_proj."
                     accum = self.weights[key + "weight"].float() @ (value / scale).round().clamp(-127, 127)
                     return accum * scale * self.weights[key + "weight_scale"]
 
@@ -69,7 +75,7 @@ def main():
     hf = hf_model(hf_cfg)
     cfg = hf_cfg.to_dict()
     cfg.update(architectures=["Qwen3_5ForCausalLM"], num_experts=2, num_experts_per_tok=2,
-               moe_intermediate_size=32, norm_topk_prob=True)
+               moe_intermediate_size=32, shared_expert_intermediate_size=64, norm_topk_prob=True)
     weights = {k: v.contiguous() for k, v in hf.state_dict().items() if ".mlp." not in k}
     rng = torch.Generator().manual_seed(731)
     for index, layer in enumerate(hf.model.layers):
@@ -77,6 +83,7 @@ def main():
         layer.mlp = ref
         prefix = f"model.layers.{index}.mlp."
         weights[prefix + "gate.weight"] = ref.router
+        weights[prefix + "shared_expert_gate.weight"] = ref.shared_gate
         weights.update({prefix + k: v for k, v in ref.weights.items()})
     checkpoint = out / "checkpoint"
     save_tokenizer(checkpoint, cfg["vocab_size"], eos_in_config=False)
@@ -100,7 +107,8 @@ def main():
             with worker.service("kernels.catalog@1").recording() as used:
                 logits = driver.generate([0], 5, chunk)[0]
             solution = "ascend.native_experts" if platform else "reference.w8a8_experts"
-            assert solution in used and request.outputs == expected_ids
+            shared = "ascend.native_shared" if platform else "reference.w8a8_shared"
+            assert {solution, shared} <= used and request.outputs == expected_ids
             errors = []
             for actual, expected in zip(logits, expected_logits, strict=True):
                 assert actual.device.type == args.device
@@ -125,7 +133,7 @@ def main():
                     torch.testing.assert_close(value, histories[0][key], atol=2e-4, rtol=2e-4)
             histories.append(state)
             report["steps"].append(dict(chunk=chunk, epochs=driver.epoch, max_logit_errors=errors,
-                                        state_tensors=len(state), solution=solution))
+                                        state_tensors=len(state), solution=solution, shared=shared))
         finally:
             worker.close()
 
@@ -141,12 +149,44 @@ def main():
             body = dict(model="qwen-check", prompt=text, temperature=0, max_tokens=len(expected_ids), ignore_eos=True)
             req = Request(f"http://127.0.0.1:{args.http_port}/v1/completions", data=json.dumps(body).encode(),
                           headers={"Content-Type": "application/json"})
-            with urlopen(req, timeout=120) as stream:
-                response = json.load(stream)
-            actual = response["choices"][0]["text"]
-            assert actual == tokenizer.decode(expected_ids, skip_special_tokens=True), (actual, expected_ids)
-            assert response["usage"]["completion_tokens"] == len(expected_ids)
-            report["http_text"] = actual
+            def check_request():
+                with urlopen(req, timeout=120) as stream:
+                    response = json.load(stream)
+                    identity = stream.headers["x-engine-identity"]
+                actual = response["choices"][0]["text"]
+                assert actual == tokenizer.decode(expected_ids, skip_special_tokens=True), (actual, expected_ids)
+                assert response["usage"]["completion_tokens"] == len(expected_ids)
+                assert identity
+                return identity, actual
+
+            def apply(source, check=True):
+                return subprocess.run(command + ["control", "apply", "--source", str(source), "--run", str(run)],
+                                      check=check)
+
+            before, report["http_text"] = check_request()
+            candidate = out / "candidate"
+            shutil.copytree(ws, candidate)
+            unit = candidate / "engine/kernels/w8a8/unit.py"
+            original = unit.read_text()
+            alternate = original.replace("counts.append(rows.numel())", "counts.append(rows.shape[0])")
+            assert alternate != original
+            unit.write_text(alternate)
+            apply(candidate)
+            updated, _ = check_request()
+            assert before != updated
+            # Fail in candidate construction, after the control plane has started the change.
+            unit.write_text(alternate.replace('        reference = "reference.w8a8_experts"',
+                                              '        raise RuntimeError("injected W8A8 acceptance failure")'))
+            failed = apply(candidate, check=False)
+            assert failed.returncode != 0
+            assert check_request()[0] == updated
+            apply(ws)
+            restored, _ = check_request()
+            subprocess.run(command + ["sleep", "--wait-empty", "--run", str(run)], check=True)
+            subprocess.run(command + ["wake", "--run", str(run)], check=True)
+            awake, _ = check_request()
+            report["http_identities"] = dict(baseline=before, candidate=updated, after_rejection=updated,
+                                             restored=restored, awake=awake)
         finally:
             subprocess.run(command + ["stop", "--run", str(run)], check=True)
     (out / "result.json").write_text(json.dumps(report, indent=2))

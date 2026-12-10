@@ -133,6 +133,10 @@ class Unit:
         register = partial(ctx.register, "kernels.catalog@1")
         register(Definition(name, routed_experts.__doc__ or "Routed W8A8 experts", reference, Tolerance(1e-6, 1e-6)))
         register(Implementation(Solution(reference, name, __name__ + ":routed_experts"), routed_experts))
+        shared = "moe.w8a8_shared@1"
+        ref_shared = "reference.w8a8_shared"
+        register(Definition(shared, "Single sigmoid-gated W8A8 shared expert", ref_shared, Tolerance(1e-6, 1e-6)))
+        register(Implementation(Solution(ref_shared, shared, __name__ + ":routed_experts"), routed_experts))
         if config["w8a8.cpu_p71_replay"]:
             register(Implementation(Solution("cpu.p71_tiles", name, __name__ + ":cpu_p71_experts",
                                              requires=["cpu"]), cpu_p71_experts))
@@ -140,6 +144,8 @@ class Unit:
             register(Implementation(Solution("ascend.w8a8_experts", name, __name__ + ":offloaded_experts",
                                              requires=["cpu"]), offloaded_experts))
         if any("npu" in dev.capabilities for dev in ctx.platform.devices()):
+            register(Implementation(Solution("ascend.native_shared", shared, __name__ + ":native_experts",
+                                             requires=["npu"]), native_experts))
             path = config["w8a8.p71_library"]
             if path:
                 library = str(Path(path).resolve(strict=True))

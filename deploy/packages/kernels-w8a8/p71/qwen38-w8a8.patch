@@ -12,13 +12,14 @@ index 80d947a..b05f832 100644
  python_packages = []
  
 diff --git a/packages/models/qwen38/units/models/qwen38/config.py b/packages/models/qwen38/units/models/qwen38/config.py
-index 3db7b97..7b2015e 100644
+index 3db7b97..ea4ed87 100644
 --- a/packages/models/qwen38/units/models/qwen38/config.py
 +++ b/packages/models/qwen38/units/models/qwen38/config.py
-@@ -35,13 +35,25 @@ class Qwen3_5TextConfig(msgspec.Struct, frozen=True):
+@@ -35,13 +35,27 @@ class Qwen3_5TextConfig(msgspec.Struct, frozen=True):
      mamba_ssm_dtype: str = ""
      """The SSM state dtype the checkpoint asks for, in SGLang's names; empty: none (``mamba2_state_dtype``)."""
  
++    shared_expert_intermediate_size: int = 0
 +    num_experts: int = 0
 +    num_experts_per_tok: int = 0
 +    moe_intermediate_size: int = 0
@@ -32,10 +33,11 @@ index 3db7b97..7b2015e 100644
          rope = d.get("rope_parameters") or d.get("rope_scaling") or {}
 +        experts = d.get("num_experts", 0)
 +        if experts and (not 1 <= d["num_experts_per_tok"] <= experts or d["moe_intermediate_size"] < 1
-+                        or d.get("shared_expert_intermediate_size", 0) or d.get("decoder_sparse_step", 1) != 1
++                        or d.get("shared_expert_intermediate_size", 0) < 0 or d.get("decoder_sparse_step", 1) != 1
 +                        or d.get("mlp_only_layers")):
-+            raise ValueError("expected homogeneous routed expert layers without shared experts")
++            raise ValueError("expected homogeneous routed expert layers with valid expert sizes")
          return Qwen3_5TextConfig(
++            shared_expert_intermediate_size=d.get("shared_expert_intermediate_size", 0),
 +            num_experts=experts, num_experts_per_tok=d.get("num_experts_per_tok", 0),
 +            moe_intermediate_size=d.get("moe_intermediate_size", 0), norm_topk_prob=d.get("norm_topk_prob", True),
              vocab_size=d["vocab_size"], hidden_size=d["hidden_size"], intermediate_size=d["intermediate_size"],
@@ -138,10 +140,10 @@ index e3c46e3..256214e 100644
  [reads]
 diff --git a/packages/models/qwen38/units/models/qwen38/w8a8.py b/packages/models/qwen38/units/models/qwen38/w8a8.py
 new file mode 100644
-index 0000000..f328839
+index 0000000..30756d5
 --- /dev/null
 +++ b/packages/models/qwen38/units/models/qwen38/w8a8.py
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,73 @@
 +"""Single-rank routed SwiGLU experts with dynamic symmetric activation quantization."""
 +import re
 +
@@ -153,9 +155,14 @@ index 0000000..f328839
 +def declarations(cfg, dtype, prefix):
 +    experts, hidden, inner = cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size
 +    result = [WeightDecl(prefix + "gate.weight", (experts, hidden), dtype)]
-+    for name, (out, inp) in {"gate": (inner, hidden), "up": (inner, hidden), "down": (hidden, inner)}.items():
-+        result.append(WeightDecl(prefix + "experts." + name, (experts, out, inp), "i8"))
-+        result.append(WeightDecl(prefix + "experts." + name + "_scales", (experts, out), "f32"))
++    banks = [("experts.", experts, inner)]
++    if cfg.shared_expert_intermediate_size:
++        result.append(WeightDecl(prefix + "shared_expert_gate.weight", (1, hidden), dtype))
++        banks.append(("shared_expert.", 1, cfg.shared_expert_intermediate_size))
++    for bank, count, width in banks:
++        for name, (out, inp) in {"gate": (width, hidden), "up": (width, hidden), "down": (hidden, width)}.items():
++            result.append(WeightDecl(prefix + bank + name, (count, out, inp), "i8"))
++            result.append(WeightDecl(prefix + bank + name + "_scales", (count, out), "f32"))
 +    return result
 +
 +
@@ -163,10 +170,14 @@ index 0000000..f328839
 +
 +
 +def load_expert(name, value, tensors, slices):
-+    match = EXPERT_KEY.fullmatch(name)
++    # Store the singleton shared bank with the same axes as the routed bank.
++    shared = ".mlp.shared_expert." in name
++    match = EXPERT_KEY.fullmatch(name.replace(".mlp.shared_expert.", ".mlp.experts.0.") if shared else name)
 +    if match is None:
 +        return False
 +    prefix, index, projection, kind = match.groups()
++    if shared:
++        prefix = prefix.replace(".mlp.experts.", ".mlp.shared_expert.")
 +    key = prefix + projection + ("_scales" if kind == "weight_scale" else "")
 +    if key not in tensors:
 +        return False
@@ -199,4 +210,10 @@ index 0000000..f328839
 +    experts = {k.removeprefix("mlp.experts."): v for k, v in weights.items() if k.startswith("mlp.experts.")}
 +    output, _ = catalog.call("moe.w8a8_experts@1", {"tokens": len(x), "width": x.shape[-1]},
 +                             tokens, steps.flatten(), ids, probs, active, experts)
++    if cfg.shared_expert_intermediate_size:
++        shared = {k.removeprefix("mlp.shared_expert."): v for k, v in weights.items() if k.startswith("mlp.shared_expert.")}
++        gate = torch.nn.functional.linear(x, weights["mlp.shared_expert_gate.weight"]).float().sigmoid()
++        contribution, _ = catalog.call("moe.w8a8_shared@1", {"tokens": len(x), "width": x.shape[-1]},
++                                       tokens, steps.flatten(), torch.zeros_like(ids[:, :1]), gate, active, shared)
++        output = output + contribution
 +    return output.to(x.dtype)
