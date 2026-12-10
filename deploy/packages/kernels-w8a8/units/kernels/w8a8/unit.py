@@ -280,7 +280,7 @@ def cloud_gdn_decode(mixed_qkv, a, b, A_log, dt_bias, scale, ssm_states, cache_i
     nk = num_v_heads // 3
     eligible = (
         mixed_qkv.device.type == "npu" and mixed_qkv.dtype == a.dtype == b.dtype == torch.bfloat16
-        and A_log.dtype == dt_bias.dtype == ssm_states.dtype == torch.float32
+        and A_log.dtype == ssm_states.dtype == torch.float32 and dt_bias.dtype in (torch.bfloat16, torch.float32)
         and num_v_heads in (12, 48) and head_v_dim == 128 and scale == 128 ** -0.5
         and 1 <= batch <= 14 and mixed_qkv.shape == (batch, (2 * nk + num_v_heads) * 128)
         and ssm_states.shape[1:] == (num_v_heads, 128, 128) and ssm_states.is_contiguous()
