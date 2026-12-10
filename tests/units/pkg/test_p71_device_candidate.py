@@ -116,3 +116,26 @@ def test_grouped_matmul_handles_padding_and_duplicate_routes(monkeypatch: pytest
         expected, ref_counts = unit.routed_experts(*args)
         assert actual.dtype == expected.dtype and torch.equal(actual, expected)
         assert counts == ref_counts
+
+
+def test_aligned_gdn_keeps_rows_and_state_slots_independent():
+    rng = torch.Generator().manual_seed(71)
+    nk, nv, dim = 2, 6, 16
+    mixed = torch.randn(3, (2 * nk + nv) * dim, generator=rng).bfloat16()
+    a, b = torch.randn(2, 3, nv, generator=rng).bfloat16()
+    log_decay, bias = torch.randn(2, nv, generator=rng)
+    slots = torch.tensor([4, 0, 2])
+    batched = torch.randn(5, nv, dim, dim, generator=rng)
+    individual = batched.clone()
+    original = batched.clone()
+
+    def run(m, x, y, state, idx):
+        return unit.aligned_gdn_decode(m, x, y, log_decay, bias, dim ** -0.5, state, idx, nk, nv, dim)
+
+    for _ in range(3):
+        output = run(mixed, a, b, batched, slots)
+        pieces = [run(m, x, y, individual, idx) for m, x, y, idx in
+                  zip(mixed.split(1), a.split(1), b.split(1), slots.split(1), strict=True)]
+        assert torch.equal(output, torch.cat(pieces, dim=1))
+        assert torch.equal(batched, individual)
+        assert torch.equal(batched[1::2], original[1::2])

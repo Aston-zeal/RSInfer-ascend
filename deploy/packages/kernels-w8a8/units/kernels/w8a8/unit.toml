@@ -17,3 +17,4 @@ services = ["kernels.catalog@1"]
 "w8a8.p71_mode" = { type = "str", default = "auto", binding = "startup", doc = "Select auto (legacy behavior), baseline, p71, packed, grouped, gmm, planned, or diagnostic skip_routed. A control apply reloads the kernel unit at the update barrier." }
 
 "gdn.cloud_v2" = { type = "bool", default = false, binding = "startup", doc = "Enable cloud_ops_turbo v2 for supported single-token BF16 GDN decode on Ascend." }
+"gdn.aligned_decode" = { type = "bool", default = false, binding = "startup", doc = "Use the BF16 single-token Ascend recurrence with reference rounding for validated Qwen layouts." }
