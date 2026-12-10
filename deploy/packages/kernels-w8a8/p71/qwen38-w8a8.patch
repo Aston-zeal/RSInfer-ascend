@@ -262,10 +262,10 @@ index e3c46e3..a58c4e2 100644
 +"qwen.shared_expert_fp32" = {type="bool", default=false, binding="startup", doc="Load and compute a floating shared expert alongside W8A8 routed experts."}
 diff --git a/packages/models/qwen38/units/models/qwen38/w8a8.py b/packages/models/qwen38/units/models/qwen38/w8a8.py
 new file mode 100644
-index 0000000..6b47731
+index 0000000..3003d5e
 --- /dev/null
 +++ b/packages/models/qwen38/units/models/qwen38/w8a8.py
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,117 @@
 +"""Single-rank routed SwiGLU experts with dynamic symmetric activation quantization."""
 +import re
 +
@@ -294,7 +294,7 @@ index 0000000..6b47731
 +    return result
 +
 +
-+EXPERT_KEY = re.compile(r"(.+\.mlp\.experts\.)(\d+)\.(gate|up|down)_proj\.(weight|weight_scale)")
++EXPERT_KEY = re.compile(r"(.+\.mlp\.experts\.)(\d+)\.(gate|up|down)_proj\.(weight|weight_scale|weight_offset)")
 +
 +
 +def load_expert(name, value, tensors, slices, start=0):
@@ -306,6 +306,21 @@ index 0000000..6b47731
 +    prefix, index, projection, kind = match.groups()
 +    if shared:
 +        prefix = prefix.replace(".mlp.experts.", ".mlp.shared_expert.")
++    # Symmetric quantization allows omitted or zero offsets. Reject an incompatible
++    # checkpoint at load time instead of silently running an incorrect projection.
++    if kind == "weight_offset":
++        scale_key = prefix + projection + "_scales"
++        if scale_key not in tensors:
++            if shared and prefix + projection in tensors:
++                raise ValueError(f"unexpected quantization offset on floating shared expert: {name}")
++            return False
++        bank = tensors[scale_key]
++        local = int(index) - (0 if shared else start)
++        if not 0 <= local < len(bank):
++            raise ValueError(f"expert index outside this rank: {name}")
++        if value.numel() not in (1, bank.size(1)) or torch.count_nonzero(value).item():
++            raise ValueError(f"expected zero symmetric W8A8 weight offset: {name}")
++        return True
 +    key = prefix + projection + ("_scales" if kind == "weight_scale" else "")
 +    packed = not shared and projection in ("gate", "up") and kind == "weight"
 +    if packed:

@@ -154,3 +154,15 @@ A3 的原生双投影候选通过 `packed.enabled` 选择。Qwen 加载器把 ch
 `planned.enabled` 保留两次 grouped matmul，将小 decode 批次的专家分组、累计 token 数和输出归并索引在主机上准备，再一次上传。与 `gmm.enabled` 的对照衡量准备路由的成本；它适用于 CPU 同步开销可接受的小批次，尚需按实际并发和序列长度验证。
 
 若 checkpoint 的 routed experts 是 INT8、共享专家的三个投影及 sigmoid 门权重是 FP32，使用 `--set qwen.shared_expert_fp32=true`。模型将共享专家保留为 FP32 SwiGLU，按原精度计算并在路由专家归并后相加。该启动配置会改变权重缓冲区声明，默认继续使用 W8A8 共享专家。可用 `qwen_eager_acceptance.py --fp32-shared` 对照独立模型的 logits、缓存和生成结果。
+
+### 用真实 checkpoint 回放多 rank MoE 层
+
+安装配套 Qwen 和 kernels-w8a8 包后，可对含 FP32 共享专家、对称 INT8 路由专家的索引式 safetensors checkpoint 做逐层检查。每个进程只加载本 rank 的专家，使用相同的随机 hidden，按实际模型路径完成路由、两次投影、HCCL 归并和共享专家计算。回放先逐元素核对完整层输出，再以正序和反序测量各候选。每个 rank 分别写出每组样本的平均毫秒数。
+
+```sh
+python -m torch.distributed.run --standalone --nproc-per-node=2 \
+  doc/evaluations/checkpoint_moe_replay.py "$WORKSPACE" "$CHECKPOINT" "$RESULTS" \
+  --layer 0 --rows 1 4 14 32
+```
+
+先为进程配置已分配的 NPU；运行前按 rank 数预留该层权重的 HBM。CPU 单进程可加 `--device cpu` 验证装载和 reference 路径。种子输入和逐步同步适合定位算子差异，服务 TPOT 仍通过流式请求测量。量化偏移若存在，加载器检查其长度及数值；当前仅支持零偏移。

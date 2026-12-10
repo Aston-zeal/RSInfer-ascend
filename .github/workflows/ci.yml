@@ -72,3 +72,5 @@ jobs:
           PYTHONPATH=engine uv run python doc/evaluations/qwen_w8a8_ab.py tests/units/pkg/p71_replay_fixture.json "$RUNNER_TEMP/p71-cycle.json" --model-units upstream-packages/packages/models/qwen38/units --pattern balanced --live-cycle
       - name: Compare mixed FP32 shared and W8A8 routed experts to the CPU reference
         run: uv run python doc/evaluations/qwen_eager_acceptance.py "$RUNNER_TEMP/qwen-ws" "$RUNNER_TEMP/fp-shared" --fp32-shared
+      - name: Replay one indexed checkpoint layer on CPU
+        run: uv run python doc/evaluations/checkpoint_moe_replay.py "$RUNNER_TEMP/qwen-ws" "$RUNNER_TEMP/fp-shared/checkpoint" "$RUNNER_TEMP/layer-replay" --device cpu --rows 1 4 --rounds 1 --repeats 1

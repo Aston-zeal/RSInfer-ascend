@@ -31,6 +31,7 @@ class ReferenceExperts(torch.nn.Module):
                     self.weights[key + "weight"] = torch.randn(shape, generator=generator) * 0.05
                     continue
                 self.weights[key + "weight"] = torch.randint(-16, 17, shape, dtype=torch.int8, generator=generator)
+                self.weights[key + "weight_offset"] = torch.zeros(shape[0], 1)
                 self.weights[key + "weight_scale"] = 0.01 * (1 + torch.rand(shape[0], generator=generator))
 
     def forward(self, hidden):
