@@ -228,7 +228,7 @@ def main():
             shutil.copytree(ws, candidate)
             unit = candidate / "engine/kernels/w8a8/unit.py"
             original = unit.read_text()
-            alternate = original.replace("counts.append(rows.numel())", "counts.append(rows.shape[0])")
+            alternate = original.replace("counts[expert] = rows.numel()", "counts[expert] = rows.shape[0]")
             assert alternate != original
             unit.write_text(alternate)
             apply(candidate)

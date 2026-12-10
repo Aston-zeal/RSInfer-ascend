@@ -28,8 +28,40 @@ def ascend_matmul(rows, weights):
     return npu_matmul(rows.to("npu"), weights).cpu()
 
 
+def per_expert_routes(ids, active, experts):
+    if ((ids[active] < -1) | (ids[active] >= experts)).any():
+        raise ValueError("active route contains an unknown expert")
+    for expert in range(experts):
+        rows, slots = ((ids == expert) & active[:, None]).nonzero(as_tuple=True)
+        yield expert, rows, slots
+
+
+def grouped_routes(ids, active, experts):
+    """Group a small decode batch on the host and upload its compact route table once."""
+    assignments = torch.where(active[:, None], ids, -1).cpu().tolist()
+    buckets = [[] for _ in range(experts)]
+    for row, choices in enumerate(assignments):
+        for slot, expert in enumerate(choices):
+            if expert == -1:
+                continue
+            if not 0 <= expert < experts:
+                raise ValueError("active route contains an unknown expert")
+            buckets[expert].append((row, slot))
+    pairs = [pair for bucket in buckets for pair in bucket]
+    if not pairs:
+        return
+    indices = torch.tensor(pairs, dtype=torch.long).T.contiguous().to(ids.device)
+    offset = 0
+    for expert, bucket in enumerate(buckets):
+        if bucket:
+            end = offset + len(bucket)
+            rows, slots = indices[:, offset:end].unbind()
+            yield expert, rows, slots
+            offset = end
+
+
 @torch.inference_mode()
-def routed_experts(tokens, scales, expert_ids, probabilities, active, weights, *, matmul=integer_matmul, paired=None):
+def routed_experts(tokens, scales, expert_ids, probabilities, active, weights, *, matmul=integer_matmul, paired=None, group_routes=False):
     """Return FP32 combined rows and assignment counts. A route ID of -1 pads a top-k slot.
 
     Weights are batched [experts, out, in] int8; each *_scales is [experts, out].
@@ -54,13 +86,11 @@ def routed_experts(tokens, scales, expert_ids, probabilities, active, weights, *
             raise ValueError(f"{name} must be int8 with shape {shape}")
         if channels.shape != shape[:2] or channels.dtype != torch.float32:
             raise ValueError(f"{name}_scales must have one FP32 scale per expert output channel")
-    if ((expert_ids[active] < -1) | (expert_ids[active] >= experts)).any():
-        raise ValueError("active route contains an unknown expert")
     output = torch.zeros(tokens.shape, dtype=torch.float32, device=tokens.device)
-    counts = []
-    for expert in range(experts):
-        rows, slots = ((expert_ids == expert) & active[:, None]).nonzero(as_tuple=True)
-        counts.append(rows.numel())
+    counts = [0] * experts
+    routes = grouped_routes(expert_ids, active, experts) if group_routes else per_expert_routes(expert_ids, active, experts)
+    for expert, rows, slots in routes:
+        counts[expert] = rows.numel()
         if rows.numel() == 0:
             continue
 
@@ -122,7 +152,7 @@ def p71_experts(*args):
     return routed_experts(*args, matmul=npu_matmul, paired=p71_pair)
 
 
-def packed_experts(tokens, scales, expert_ids, probabilities, active, weights):
+def packed_experts(tokens, scales, expert_ids, probabilities, active, weights, *, group_routes=False):
     packed = weights["gate_up"]
     torch_npu = import_module("torch_npu")
     ones = torch.ones(packed.size(1), dtype=torch.float32, device=packed.device)
@@ -132,7 +162,11 @@ def packed_experts(tokens, scales, expert_ids, probabilities, active, weights):
         return acc.chunk(2, dim=1)
 
     return routed_experts(tokens, scales, expert_ids, probabilities, active, weights,
-                          matmul=npu_matmul, paired=pair)
+                          matmul=npu_matmul, paired=pair, group_routes=group_routes)
+
+
+def grouped_experts(*args):
+    return packed_experts(*args, group_routes=True)
 
 
 def native_experts(*args):
@@ -156,18 +190,22 @@ class Unit:
         register(Definition(shared, "Single sigmoid-gated W8A8 shared expert", ref_shared, Tolerance(1e-6, 1e-6)))
         register(Implementation(Solution(ref_shared, shared, __name__ + ":routed_experts"), routed_experts))
         mode = config["w8a8.p71_mode"]
-        if mode not in ("auto", "baseline", "p71", "skip_routed", "packed"):
+        if mode not in ("auto", "baseline", "p71", "skip_routed", "packed", "grouped"):
             raise ValueError(f"unknown w8a8.p71_mode: {mode}")
         npu = any("npu" in dev.capabilities for dev in ctx.platform.devices())
         cpu_candidate = config["w8a8.cpu_p71_replay"]
         path = config["w8a8.p71_library"]
         if mode == "p71" and not (path if npu else cpu_candidate):
             raise ValueError("p71 mode requires a P71 library on NPU or cpu_p71_replay on CPU")
-        if mode == "packed":
+        if mode in ("packed", "grouped"):
             if not npu:
                 raise ValueError("packed mode requires an NPU and packed Qwen expert weights")
-            register(Implementation(Solution("ascend.packed_gate_up", name, __name__ + ":packed_experts",
-                                             requires=["npu"]), packed_experts))
+            if mode == "grouped":
+                register(Implementation(Solution("ascend.grouped_routes", name, __name__ + ":grouped_experts",
+                                                 requires=["npu"]), grouped_experts))
+            else:
+                register(Implementation(Solution("ascend.packed_gate_up", name, __name__ + ":packed_experts",
+                                                 requires=["npu"]), packed_experts))
         if mode == "skip_routed":
             register(Implementation(Solution("diagnostic.skip_routed", name, __name__ + ":skip_routed"), skip_routed))
         if cpu_candidate and mode in ("p71", "auto"):

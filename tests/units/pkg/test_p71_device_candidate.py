@@ -77,3 +77,15 @@ def test_preloaded_library_can_switch_without_loading_again(tmp_path):
         load.assert_not_called()
     with pytest.raises(ValueError, match="requires a P71 library"):
         unit.Unit(ctx, {**config, "w8a8.p71_mode": "p71", "w8a8.p71_library": ""})
+
+
+@pytest.mark.parametrize("enabled", [[True, True, False], [False, False, False]])
+def test_grouped_routes_preserve_slots_and_padding(enabled: list[bool]):
+    ids = torch.tensor([[2, 2, -1], [0, -1, 2], [7, -2, 99]])
+    active = torch.tensor(enabled)
+    def records(fn):
+        return [(expert, rows.tolist(), slots.tolist())
+                for expert, rows, slots in fn(ids, active, 4) if rows.numel()]
+    assert records(unit.grouped_routes) == records(unit.per_expert_routes)
+    with pytest.raises(ValueError, match="unknown expert"):
+        list(unit.grouped_routes(ids, torch.ones_like(active), 4))
