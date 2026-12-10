@@ -43,6 +43,7 @@ from typing import TYPE_CHECKING, Any, TextIO
 REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO), str(REPO / "engine")]
 
+from deploy import roofline  # noqa: E402
 from deploy.models.hf import cut, read_config  # noqa: E402
 from deploy.pkg.cli import register_pkg_subparser  # noqa: E402
 from deploy.pkg.env import probe_environment  # noqa: E402
@@ -1224,6 +1225,7 @@ def parser(*, workspace: Path | None = None) -> argparse.ArgumentParser:
     k.add_argument("--dtype", choices=("bf16", "f32"), default="bf16")
     k.add_argument("--device", choices=("cuda", "cpu"), default="cuda", help="where to initialize")
     k.add_argument("--seed", type=int, default=0)
+    roofline.options(sub.add_parser("roofline", help="generate an offline NPU operator roofline report"))
     register_pkg_subparser(sub, REPO)
     return ap
 
@@ -1263,6 +1265,8 @@ def main(argv: list[str]) -> int:
             return cmd_sleep(args, args.command == "sleep")
         case "chat" | "complete":
             return cmd_chat(args, args.command == "complete")
+        case "roofline":
+            return roofline.run(args)
         case "checkpoint":
             return cmd_checkpoint(args)
         case "pkg":

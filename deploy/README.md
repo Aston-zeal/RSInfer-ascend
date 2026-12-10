@@ -171,3 +171,11 @@ $A serve /path/to/model \
     - `--model A --tokenizer B` 时丢了模型的结束 token（Codex，#37）：结束 token 只从 tokenizer 目录 B 的配置里读，A 声明的（比如 `[0, 5]`）丢了，模型输出结束符以后还接着生成。现在照 SGLang 从模型目录读（`frontend.model_path`），再并上 tokenizer 自己的。
     - f32 和 HF 对比时，cuDNN 的卷积默认走 TF32，部分模型的首步 logits 差到 8e-3：GPU 测试现在关掉 TF32（`tests/gpu/support.py`）。
     - conv state 默认 bf16（照 SGLang，#35），f32 对比要加 `--conv-dtype f32`；`serve` 新增 `--kv-dtype`、`--ssm-dtype`、`--conv-dtype`。
+
+## 离线 NPU Roofline 报告
+
+`python deploy/rsinfer.py roofline PROFILE --out roofline.html` 接受 msprof 的 op_summary CSV、包含这些 CSV 的导出目录，或含 `groups` 数组的聚合 JSON。浏览器可离线打开 HTML，按算子名、形状、stream 和证据筛选，按单次可省耗时、实测耗时或倍数排序。展开行可查看来源和统计口径。CSV 按文件、设备、stream、算子实例与输入输出规格分组。
+
+默认硬件情景为每 die HBM 1.6 TB/s、INT8 560 TOPS。可用 `--hardware hardware.json` 指定所测硬件，例如 `{"name":"实验配置","hbm_tb_s":1.6,"peak_tops":{"INT8":560}}`。带宽使用十进制单位，矩阵乘加计两个运算。每次调用下界取计算时间与 HBM 时间中的最大值，加速上限等于实测时间除以下界。缺少对应精度峰值时仅估算带宽约束。
+
+聚合组至少包含 `op` 和 `mean_us`。BF16/FP16 MatMul 支持二维权重和可识别的 16×16 分块布局，可从 `input_shapes` 与 `input_types` 建模；也可为任意组提供 `ops`、`hbm_bytes`、`compute_dtype`（均对应一次调用）。融合和通信算子缺证据时保留实测耗时。可选 `--moe-replay DIR` 接受同一负载的 route-balance.json 与 comparison.json，结合 profiling 中的 INT8 专家权重形状，单列各层/行数的最慢 rank 基线中位数与理想下界。该模型只包含活跃专家冷读和专家矩阵乘。传入者需确认回放和 profiling 的模型、权重布局与并行策略一致。
