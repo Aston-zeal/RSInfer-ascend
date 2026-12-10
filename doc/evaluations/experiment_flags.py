@@ -1,6 +1,7 @@
 """Translate exclusive experiment markers into coordinated RSInfer config updates."""
 import argparse
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -17,7 +18,7 @@ def desired_mode(directory):
     return selected[0] if selected else "baseline"
 
 
-def reconcile(mode, control):
+def reconcile(mode, control, wait_empty=None):
     def workers():
         procs = control("introspect")["procs"]
         states = {f"{p['proc']['host']}/worker/{p['proc']['index']}": p["config"].get(KEY)
@@ -30,6 +31,8 @@ def reconcile(mode, control):
     receipt = {}
     if any(value != mode for value in before.values()):
         args = ("apply", "--config", json.dumps({KEY: mode}), "--intent", "file switch " + mode)
+        if wait_empty is not None:
+            args += ("--wait-empty", str(wait_empty))
         plan = control(*args, "--dry-run")
         if (plan["status"] != "planned" or any(plan.get(k) for k in ("restart_engine", "spawn", "stop"))
                 or any(p.get("restart") for p in plan.get("processes", {}).values())):
@@ -48,7 +51,11 @@ def main():
     parser.add_argument("--run", required=True, type=Path)
     parser.add_argument("--flags", required=True, type=Path)
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--wait-empty", type=float, metavar="SECONDS",
+                        help="Wait for admitted requests before switching; new requests may receive HTTP 503")
     args = parser.parse_args()
+    if args.wait_empty is not None and (not math.isfinite(args.wait_empty) or args.wait_empty <= 0):
+        parser.error("--wait-empty requires a finite positive number of seconds")
     args.flags.mkdir(parents=True, exist_ok=True)
     cli = Path(__file__).resolve().parents[2] / "deploy/rsinfer.py"
 
@@ -72,7 +79,7 @@ def main():
             mode = desired_mode(args.flags)
             if mode != previous:
                 publish("applying", mode=mode)
-                publish("ready", **reconcile(mode, control))
+                publish("ready", **reconcile(mode, control, args.wait_empty))
                 previous = mode
         except ValueError as exc:
             publish("error", message=str(exc))

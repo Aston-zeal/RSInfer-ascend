@@ -144,3 +144,5 @@ python doc/evaluations/experiment_flags.py --run "$RUN" --flags "$FLAGS"
 jump_moe 在所有调用该 W8A8 路由专家实现的位置返回零贡献，保留路由、共享专家及外层残差路径。这个开关用于诊断该段耗时；精度验收使用 P71 与恢复后的基线。
 
 A3 的原生双投影候选通过 `packed.enabled` 选择。Qwen 加载器把 checkpoint 中每个 routed expert 的 gate 和 up 写入同一个 INT8 缓冲区的两个切片，基线与 P71 各自读取对应视图。packed 路径执行一次量化矩阵乘法并拆出两路 INT32 输出。使用配套的 Qwen 补丁后，NPU 的 `--live-cycle --packed-trial --timing-steps 60` 会额外测量该候选和恢复后的基线。每组预热三步，记录单层 worker 从取步到同步完成的耗时，包含回放采样开销。
+
+持续压测中，默认策略可能因已有请求而拒绝切换，并保持原配置。需要等待已有请求完成时，可在文件监视器命令上添加 `--wait-empty 15`（秒）。排空期间新请求可能收到 HTTP 503 和 Retry-After，压测时应同时记录拒绝次数与成功请求的耗时。
