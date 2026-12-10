@@ -198,6 +198,25 @@ def host_gmm_plan(ids, active, experts):
     return counts, (rows, slots, assigned, ends, inverse.reshape(len(ids), width))
 
 
+def grouped_contributions(tokens, scales, probabilities, weights, rows, slots, assigned, ends):
+    torch_npu = import_module("torch_npu")
+
+    def project(x, matrices):
+        return torch_npu.npu_grouped_matmul(
+            [x], [matrices.transpose(1, 2)], group_list=ends,
+            split_item=3, group_type=0, output_dtype=torch.int32)[0]
+
+    gate, up = project(tokens[rows], weights["gate_up"]).float().chunk(2, dim=1)
+    step = scales[rows, None]
+    hidden = (torch.nn.functional.silu(gate * step * weights["gate_scales"][assigned])
+              * (up * step * weights["up_scales"][assigned]))
+    scale = hidden.abs().amax(dim=1, keepdim=True) / 127
+    scale = torch.where(scale == 0, 1.0, scale)
+    quantized = (hidden / scale).round().clamp(-127, 127).to(torch.int8)
+    down = project(quantized, weights["down"]).float() * scale * weights["down_scales"][assigned]
+    return down * probabilities[rows, slots, None]
+
+
 @torch.inference_mode()
 def gmm_experts(tokens, scales, expert_ids, probabilities, active, weights, *, host_plan=False):
     experts = validate_experts(tokens, scales, expert_ids, probabilities, active, weights)
@@ -210,40 +229,24 @@ def gmm_experts(tokens, scales, expert_ids, probabilities, active, weights, *, h
         if plan is None:
             return output, counts
         rows, slots, assigned, ends, inverse = plan
-    else:
-        ids = torch.where(active[:, None], expert_ids, -1)
-        if ((ids < -1) | (ids >= experts)).any():
-            raise ValueError("active route contains an unknown expert")
-        rows, slots = (ids >= 0).nonzero(as_tuple=True)
-        if not rows.numel():
-            return output, [0] * experts
-        assigned = ids[rows, slots]
-        order = assigned.argsort(stable=True)
-        rows, slots, assigned = rows[order], slots[order], assigned[order]
-        device_counts = torch.bincount(assigned, minlength=experts)
-        ends = device_counts.cumsum(0)
-    torch_npu = import_module("torch_npu")
-
-    def project(x, matrices):
-        return torch_npu.npu_grouped_matmul(
-            [x], [matrices.transpose(1, 2)], group_list=ends,
-            split_item=3, group_type=0, output_dtype=torch.int32)[0]
-
-    gate, up = project(tokens[rows], bank).float().chunk(2, dim=1)
-    step = scales[rows, None]
-    hidden = (torch.nn.functional.silu(gate * step * weights["gate_scales"][assigned])
-              * (up * step * weights["up_scales"][assigned]))
-    scale = hidden.abs().amax(dim=1, keepdim=True) / 127
-    scale = torch.where(scale == 0, 1.0, scale)
-    quantized = (hidden / scale).round().clamp(-127, 127).to(torch.int8)
-    down = project(quantized, weights["down"]).float() * scale * weights["down_scales"][assigned]
-    contributions = down * probabilities[rows, slots, None]
-    if host_plan:
-        values = torch.cat((contributions, down.new_zeros((1, down.size(1)))))
+        contributions = grouped_contributions(tokens, scales, probabilities, weights, rows, slots, assigned, ends)
+        values = torch.cat((contributions, contributions.new_zeros((1, tokens.size(1)))))
         for indices in inverse.unbind(1):
             output += values[indices]
         return output, counts
-    parts = down.new_zeros((*ids.shape, tokens.size(1)))
+    ids = torch.where(active[:, None], expert_ids, -1)
+    if ((ids < -1) | (ids >= experts)).any():
+        raise ValueError("active route contains an unknown expert")
+    rows, slots = (ids >= 0).nonzero(as_tuple=True)
+    if not rows.numel():
+        return output, [0] * experts
+    assigned = ids[rows, slots]
+    order = assigned.argsort(stable=True)
+    rows, slots, assigned = rows[order], slots[order], assigned[order]
+    device_counts = torch.bincount(assigned, minlength=experts)
+    ends = device_counts.cumsum(0)
+    contributions = grouped_contributions(tokens, scales, probabilities, weights, rows, slots, assigned, ends)
+    parts = contributions.new_zeros((*ids.shape, tokens.size(1)))
     parts[rows, slots] = contributions
     # Add in the same expert order as the reference without concurrent writes to a row.
     by_expert = ids.argsort(dim=1, stable=True)
