@@ -91,7 +91,8 @@ def test_grouped_routes_preserve_slots_and_padding(enabled: list[bool]):
         list(unit.grouped_routes(ids, torch.ones_like(active), 4))
 
 
-def test_grouped_matmul_handles_padding_and_duplicate_routes(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("host_plan", [False, True])
+def test_grouped_matmul_handles_padding_and_duplicate_routes(monkeypatch: pytest.MonkeyPatch, host_plan: bool):
     def grouped_mm(xs, ws, *, group_list, **kwargs):
         offset = 0
         result = []
@@ -111,7 +112,7 @@ def test_grouped_matmul_handles_padding_and_duplicate_routes(monkeypatch: pytest
     prob = torch.full_like(ids, .25, dtype=torch.float32)
     for mask in ([True, True, False], [False, False, False]):
         args = (x, torch.ones(3), ids, prob, torch.tensor(mask), weights)
-        actual, counts = unit.gmm_experts(*args)
+        actual, counts = unit.gmm_experts(*args, host_plan=host_plan)
         expected, ref_counts = unit.routed_experts(*args)
-        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        assert actual.dtype == expected.dtype and torch.equal(actual, expected)
         assert counts == ref_counts

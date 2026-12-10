@@ -36,8 +36,7 @@ def per_expert_routes(ids, active, experts):
         yield expert, rows, slots
 
 
-def grouped_routes(ids, active, experts):
-    """Group a small decode batch on the host and upload its compact route table once."""
+def host_buckets(ids, active, experts):
     assignments = torch.where(active[:, None], ids, -1).cpu().tolist()
     buckets = [[] for _ in range(experts)]
     for row, choices in enumerate(assignments):
@@ -47,6 +46,12 @@ def grouped_routes(ids, active, experts):
             if not 0 <= expert < experts:
                 raise ValueError("active route contains an unknown expert")
             buckets[expert].append((row, slot))
+    return buckets
+
+
+def grouped_routes(ids, active, experts):
+    """Group a small decode batch on the host and upload its compact route table once."""
+    buckets = host_buckets(ids, active, experts)
     pairs = [pair for bucket in buckets for pair in bucket]
     if not pairs:
         return
@@ -170,24 +175,53 @@ def packed_experts(tokens, scales, expert_ids, probabilities, active, weights, *
                           matmul=npu_matmul, paired=pair, group_routes=group_routes)
 
 
+def host_gmm_plan(ids, active, experts):
+    buckets = host_buckets(ids, active, experts)
+    counts = [len(bucket) for bucket in buckets]
+    if not any(counts):
+        return counts, None
+    rows, slots, assigned, ends = [], [], [], []
+    positions = [[] for _ in range(len(ids))]
+    for expert, bucket in enumerate(buckets):
+        for row, slot in bucket:
+            positions[row].append(len(rows))
+            rows.append(row)
+            slots.append(slot)
+            assigned.append(expert)
+        ends.append(len(rows))
+    # Sentinel indexes a zero contribution. Each row reduces in expert/slot order.
+    routes = len(rows)
+    width = max(map(len, positions))
+    inverse = [idx for row in positions for idx in row + [routes] * (width - len(row))]
+    table = torch.tensor(rows + slots + assigned + ends + inverse, dtype=torch.long).to(ids.device)
+    rows, slots, assigned, ends, inverse = table.split([routes, routes, routes, experts, len(inverse)])
+    return counts, (rows, slots, assigned, ends, inverse.reshape(len(ids), width))
+
+
 @torch.inference_mode()
-def gmm_experts(tokens, scales, expert_ids, probabilities, active, weights):
+def gmm_experts(tokens, scales, expert_ids, probabilities, active, weights, *, host_plan=False):
     experts = validate_experts(tokens, scales, expert_ids, probabilities, active, weights)
     bank = weights["gate_up"]
     if bank.shape != (experts, 2 * weights["gate"].size(1), tokens.size(1)) or bank.dtype != torch.int8:
         raise ValueError("expected packed gate/up weights")
-    ids = torch.where(active[:, None], expert_ids, -1)
-    if ((ids < -1) | (ids >= experts)).any():
-        raise ValueError("active route contains an unknown expert")
-    rows, slots = (ids >= 0).nonzero(as_tuple=True)
     output = torch.zeros_like(tokens, dtype=torch.float32)
-    if not rows.numel():
-        return output, [0] * experts
-    assigned = ids[rows, slots]
-    order = assigned.argsort(stable=True)
-    rows, slots, assigned = rows[order], slots[order], assigned[order]
-    counts = torch.bincount(assigned, minlength=experts)
-    ends = counts.cumsum(0)
+    if host_plan:
+        counts, plan = host_gmm_plan(expert_ids, active, experts)
+        if plan is None:
+            return output, counts
+        rows, slots, assigned, ends, inverse = plan
+    else:
+        ids = torch.where(active[:, None], expert_ids, -1)
+        if ((ids < -1) | (ids >= experts)).any():
+            raise ValueError("active route contains an unknown expert")
+        rows, slots = (ids >= 0).nonzero(as_tuple=True)
+        if not rows.numel():
+            return output, [0] * experts
+        assigned = ids[rows, slots]
+        order = assigned.argsort(stable=True)
+        rows, slots, assigned = rows[order], slots[order], assigned[order]
+        device_counts = torch.bincount(assigned, minlength=experts)
+        ends = device_counts.cumsum(0)
     torch_npu = import_module("torch_npu")
 
     def project(x, matrices):
@@ -203,14 +237,24 @@ def gmm_experts(tokens, scales, expert_ids, probabilities, active, weights):
     scale = torch.where(scale == 0, 1.0, scale)
     quantized = (hidden / scale).round().clamp(-127, 127).to(torch.int8)
     down = project(quantized, weights["down"]).float() * scale * weights["down_scales"][assigned]
+    contributions = down * probabilities[rows, slots, None]
+    if host_plan:
+        values = torch.cat((contributions, down.new_zeros((1, down.size(1)))))
+        for indices in inverse.unbind(1):
+            output += values[indices]
+        return output, counts
     parts = down.new_zeros((*ids.shape, tokens.size(1)))
-    parts[rows, slots] = down * probabilities[rows, slots, None]
+    parts[rows, slots] = contributions
     # Add in the same expert order as the reference without concurrent writes to a row.
     by_expert = ids.argsort(dim=1, stable=True)
     batch = torch.arange(len(output), device=output.device)
     for slot in range(ids.size(1)):
         output += parts[batch, by_expert[:, slot]]
-    return output, counts.cpu().tolist()
+    return output, device_counts.cpu().tolist()
+
+
+def planned_experts(*args):
+    return gmm_experts(*args, host_plan=True)
 
 
 def grouped_experts(*args):
@@ -238,17 +282,20 @@ class Unit:
         register(Definition(shared, "Single sigmoid-gated W8A8 shared expert", ref_shared, Tolerance(1e-6, 1e-6)))
         register(Implementation(Solution(ref_shared, shared, __name__ + ":routed_experts"), routed_experts))
         mode = config["w8a8.p71_mode"]
-        if mode not in ("auto", "baseline", "p71", "skip_routed", "packed", "grouped", "gmm"):
+        if mode not in ("auto", "baseline", "p71", "skip_routed", "packed", "grouped", "gmm", "planned"):
             raise ValueError(f"unknown w8a8.p71_mode: {mode}")
         npu = any("npu" in dev.capabilities for dev in ctx.platform.devices())
         cpu_candidate = config["w8a8.cpu_p71_replay"]
         path = config["w8a8.p71_library"]
         if mode == "p71" and not (path if npu else cpu_candidate):
             raise ValueError("p71 mode requires a P71 library on NPU or cpu_p71_replay on CPU")
-        if mode in ("packed", "grouped", "gmm"):
+        if mode in ("packed", "grouped", "gmm", "planned"):
             if not npu:
                 raise ValueError("packed mode requires an NPU and packed Qwen expert weights")
-            if mode == "gmm":
+            if mode == "planned":
+                register(Implementation(Solution("ascend.planned_gmm", name, __name__ + ":planned_experts",
+                                                 requires=["npu"]), planned_experts))
+            elif mode == "gmm":
                 register(Implementation(Solution("ascend.grouped_matmul", name, __name__ + ":gmm_experts",
                                                  requires=["npu"]), gmm_experts))
             elif mode == "grouped":

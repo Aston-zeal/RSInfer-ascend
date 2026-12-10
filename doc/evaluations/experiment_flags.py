@@ -8,7 +8,7 @@ import sys
 import time
 
 KEY = "w8a8.p71_mode"
-FLAGS = {"gmm.enabled": "gmm", "grouped.enabled": "grouped", "packed.enabled": "packed", "p71.enabled": "p71", "jump_moe.enabled": "skip_routed"}
+FLAGS = {"planned.enabled": "planned", "gmm.enabled": "gmm", "grouped.enabled": "grouped", "packed.enabled": "packed", "p71.enabled": "p71", "jump_moe.enabled": "skip_routed"}
 
 
 def desired_mode(directory):

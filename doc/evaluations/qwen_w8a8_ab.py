@@ -131,7 +131,7 @@ def main():
             assert result["tokens_per_expert"] == ([0, 0] if arm == "skip" else ids.flatten().bincount(minlength=2).tolist())
             assert result["worker"]["sampled_tokens"] == oracle.argmax(-1).tolist()
             report["arms"][arm] = {**result, "max_abs_error": float((observed - oracle).abs().max())}
-            if arm in ("restored", "after_skip", "after_packed", "after_grouped", "after_gmm"):
+            if arm in ("restored", "after_skip", "after_packed", "after_grouped", "after_gmm", "after_planned"):
                 torch.testing.assert_close(observed, baseline, rtol=0, atol=0)
             elif candidate:
                 torch.testing.assert_close(observed, baseline, rtol=1e-6, atol=1e-6)

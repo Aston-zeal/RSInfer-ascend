@@ -150,3 +150,5 @@ A3 的原生双投影候选通过 `packed.enabled` 选择。Qwen 加载器把 ch
 `grouped.enabled` 在 packed 投影基础上为小批量 decode 增加一个路由实验。它将已掩码的专家 ID 一次复制到主机，按专家整理行号和 top-k 槽位，再一次上传索引，仅执行有 token 的专家。通过与 packed 对照可以单独测量这项改动。
 
 `gmm.enabled` 将本 rank 所有有效路由按专家排序，使用两次 NPU grouped matmul 分别完成合并的 gate/up 和 down 投影。专家间共享调用，激活和逐通道量化尺度保留，合并按专家顺序进行。需使用配套 Qwen 权重布局。空路由返回全零贡献。
+
+`planned.enabled` 保留两次 grouped matmul，将小 decode 批次的专家分组、累计 token 数和输出归并索引在主机上准备，再一次上传。与 `gmm.enabled` 的对照衡量准备路由的成本；它适用于 CPU 同步开销可接受的小批次，尚需按实际并发和序列长度验证。
