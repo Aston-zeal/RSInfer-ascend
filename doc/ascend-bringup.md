@@ -129,3 +129,16 @@ PYTHONPATH=engine python doc/evaluations/qwen_w8a8_ab.py tests/units/pkg/p71_rep
 ```
 
 先核对 dry-run 的参与进程和重载范围，确认目标拓扑无需重启。切换针对同一个预加载二进制和 P71 支持的专家尺寸。新二进制仍需新进程；使用不同文件名保留可追溯性。多 rank 的请求停顿需在目标拓扑下以外部请求实测，回放里的 `local_reload_ms` 只计量单 worker 的 runtime reload。
+
+### 用文件选择本次实验
+
+启动一份安装本版本算子包的 eager 服务，预加载 P71 并选择 baseline。每个服务使用独立开关目录，由一个控制端进程监视。以下命令中的 RUN 指服务的 run 目录。监视器支持连续运行或单次同步（`--once`）。
+
+```sh
+FLAGS="$RUN/experiment-flags"
+python doc/evaluations/experiment_flags.py --run "$RUN" --flags "$FLAGS"
+```
+
+在另一终端执行 `touch "$FLAGS/p71.enabled"` 或 `touch "$FLAGS/jump_moe.enabled"`，删除当前标记即恢复 baseline。两个标记同时存在会报告冲突并保留已有配置。每次改动后等待 `status.json` 的 mode 与请求相同且 state 为 ready，检查 workers 中的目标进程。监视器在 dry-run 后通过 control apply 提交，再从各 worker 的 introspection 读回配置。压测期间让监视器独占该配置键。ready 表示配置已确认；具体请求使用的算子另由 catalog 回放核验。
+
+jump_moe 在所有调用该 W8A8 路由专家实现的位置返回零贡献，保留路由、共享专家及外层残差路径。这个开关用于诊断该段耗时；精度验收使用 P71 与恢复后的基线。

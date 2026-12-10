@@ -118,18 +118,19 @@ def main():
                             p71_library=args.p71_library if candidate else None, native_npu=npu,
                             cpu_p71=candidate and not npu, inputs=inputs, model_unit=HERE / "qwen_w8a8_layer")
             observed = torch.tensor(result.pop("outputs"))
-            torch.testing.assert_close(observed, expected, rtol=1e-6, atol=1e-6)
+            oracle = torch.zeros_like(expected) if arm == "skip" else expected
+            torch.testing.assert_close(observed, oracle, rtol=1e-6, atol=1e-6)
             torch.testing.assert_close(torch.tensor(result["route_probabilities"]), probabilities, rtol=1e-6, atol=1e-6)
             assert result["expert_ids"] == ids.tolist()
-            assert result["tokens_per_expert"] == ids.flatten().bincount(minlength=2).tolist()
-            assert result["worker"]["sampled_tokens"] == expected.argmax(-1).tolist()
-            report["arms"][arm] = {**result, "max_abs_error": float((observed - expected).abs().max())}
-            if arm == "restored":
+            assert result["tokens_per_expert"] == ([0, 0] if arm == "skip" else ids.flatten().bincount(minlength=2).tolist())
+            assert result["worker"]["sampled_tokens"] == oracle.argmax(-1).tolist()
+            report["arms"][arm] = {**result, "max_abs_error": float((observed - oracle).abs().max())}
+            if arm in ("restored", "after_skip"):
                 torch.testing.assert_close(observed, baseline, rtol=0, atol=0)
             elif candidate:
                 torch.testing.assert_close(observed, baseline, rtol=1e-6, atol=1e-6)
                 report["ab_max_abs_error"] = float((observed - baseline).abs().max())
-            else:
+            elif arm == "baseline":
                 baseline = observed
         args.result.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 

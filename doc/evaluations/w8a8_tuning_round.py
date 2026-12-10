@@ -70,7 +70,7 @@ def generate_candidate(units):
     end = src.index('\ndef offloaded_experts', start)
     body = src[start:end].replace("def routed_experts(", "def shared_input_experts(")
     body = body.replace(anchor, anchor.replace("tokens[rows]", "tokens[rows].int()"))
-    register = '        if config["w8a8.offload_gemm"]:'
+    register = '        if config["w8a8.offload_gemm"] and mode in ("auto", "baseline"):'
     if src.count(register) != 1:
         raise ValueError("unknown registration layout")
     added = ('        register(Implementation(Solution("replay.shared_input", name, '

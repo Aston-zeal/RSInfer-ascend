@@ -263,6 +263,24 @@ def main():
                 assert settings["qwen.expert_parallel"] and settings["comm.size"] == 2 and settings["sched.domains"] == 1
                 assert settings["comm.device_backend"] == ("hccl" if args.device == "npu" else "gloo")
                 _, report["ep_http_text"] = check_request()
+                if args.device == "cpu":
+                    flags = out / "ep-flags"
+                    flags.mkdir(exist_ok=True)
+                    switch = [sys.executable, str(ROOT / "doc/evaluations/experiment_flags.py"),
+                              "--run", str(ep_run), "--flags", str(flags), "--once"]
+                    marker = flags / "jump_moe.enabled"
+                    for mode in ("skip_routed", "baseline"):
+                        if mode == "baseline":
+                            marker.unlink()
+                        else:
+                            marker.touch()
+                        subprocess.run(switch, check=True)
+                        state = json.loads((flags / "status.json").read_bytes())
+                        assert state["state"] == "ready" and list(state["workers"].values()) == [mode, mode]
+                        with urlopen(req, timeout=120) as stream:
+                            response = json.load(stream)
+                        assert response["usage"]["completion_tokens"] == len(expected_ids)
+                    check_request()
             finally:
                 subprocess.run(command + ["stop", "--run", str(ep_run)], check=True)
     (out / "result.json").write_text(json.dumps(report, indent=2))

@@ -126,6 +126,11 @@ def native_experts(*args):
     return routed_experts(*args, matmul=npu_matmul)
 
 
+def skip_routed(tokens, scales, expert_ids, probabilities, active, weights):
+    """Diagnostic bypass of the routed contribution at every W8A8 catalog call."""
+    return torch.zeros_like(tokens, dtype=torch.float32), [0] * weights["gate"].shape[0]
+
+
 class Unit:
     def __init__(self, ctx, config):
         name = "moe.w8a8_experts@1"
@@ -138,17 +143,19 @@ class Unit:
         register(Definition(shared, "Single sigmoid-gated W8A8 shared expert", ref_shared, Tolerance(1e-6, 1e-6)))
         register(Implementation(Solution(ref_shared, shared, __name__ + ":routed_experts"), routed_experts))
         mode = config["w8a8.p71_mode"]
-        if mode not in ("auto", "baseline", "p71"):
+        if mode not in ("auto", "baseline", "p71", "skip_routed"):
             raise ValueError(f"unknown w8a8.p71_mode: {mode}")
         npu = any("npu" in dev.capabilities for dev in ctx.platform.devices())
         cpu_candidate = config["w8a8.cpu_p71_replay"]
         path = config["w8a8.p71_library"]
         if mode == "p71" and not (path if npu else cpu_candidate):
             raise ValueError("p71 mode requires a P71 library on NPU or cpu_p71_replay on CPU")
-        if cpu_candidate and mode != "baseline":
+        if mode == "skip_routed":
+            register(Implementation(Solution("diagnostic.skip_routed", name, __name__ + ":skip_routed"), skip_routed))
+        if cpu_candidate and mode in ("p71", "auto"):
             register(Implementation(Solution("cpu.p71_tiles", name, __name__ + ":cpu_p71_experts",
                                              requires=["cpu"]), cpu_p71_experts))
-        if config["w8a8.offload_gemm"]:
+        if config["w8a8.offload_gemm"] and mode in ("auto", "baseline"):
             register(Implementation(Solution("ascend.w8a8_experts", name, __name__ + ":offloaded_experts",
                                              requires=["cpu"]), offloaded_experts))
         if npu:
@@ -164,9 +171,9 @@ class Unit:
                 if not torch._C._dispatch_has_kernel_for_dispatch_key(
                         "rsinfer_ascend::p71_gate_up", "PrivateUse1"):
                     raise RuntimeError("P71 library lacks a PrivateUse1 kernel")
-            if path and mode != "baseline":
+            if path and mode in ("auto", "p71"):
                 register(Implementation(Solution("ascend.p71_gate_up", name, __name__ + ":p71_experts",
                                                  requires=["npu"]), p71_experts))
-            else:
+            elif mode != "skip_routed":
                 register(Implementation(Solution("ascend.native_experts", name, __name__ + ":native_experts",
                                                  requires=["npu"]), native_experts))

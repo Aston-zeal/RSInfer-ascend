@@ -175,8 +175,18 @@ def replay(case, backend, units_root=UNITS, expected_solution=None, p71_library=
             candidate = "ascend.p71_gate_up" if native_npu else "cpu.p71_tiles"
             arms = {"baseline": run_step(1, baseline)}
             reload = ReloadPlan(units_to_reload=[next(u for u in plan.units if u.id == "kernels.w8a8")])
-            for step, mode, arm, solution in ((2, "p71", "candidate", candidate),
-                                              (3, "baseline", "restored", baseline)):
+            from experiment_flags import desired_mode
+            flags = Path(directory)
+            for step, (filename, arm, solution) in enumerate((
+                    ("p71.enabled", "candidate", candidate), ("p71.enabled", "restored", baseline),
+                    ("jump_moe.enabled", "skip", "diagnostic.skip_routed"),
+                    ("jump_moe.enabled", "after_skip", baseline)), start=2):
+                marker = flags / filename
+                if arm in ("candidate", "skip"):
+                    marker.touch()
+                else:
+                    marker.unlink()
+                mode = desired_mode(flags)
                 start = perf_counter()
                 change = runtime.reload(reload, values={"w8a8.p71_mode": mode}).unwrap()
                 elapsed = (perf_counter() - start) * 1000
