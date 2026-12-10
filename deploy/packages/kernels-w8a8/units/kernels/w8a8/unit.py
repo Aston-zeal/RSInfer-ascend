@@ -326,6 +326,34 @@ def cloud_gdn_decode(mixed_qkv, a, b, A_log, dt_bias, scale, ssm_states, cache_i
     return out.reshape(1, batch, num_v_heads, head_v_dim)
 
 
+def batched_attention_decode(query, output, k_cache, v_cache, req_to_token, req_pool_indices,
+                             seq_lens, scaling=None, enable_gqa=False, causal=False, *, catalog):
+    """Group decode rows into one SDPA call while preserving their token-slot maps."""
+    batch, heads, dim = query.shape
+    eligible = (2 <= batch <= 14 and (heads, k_cache.shape[1], dim) == (6, 1, 256)
+                and not causal and enable_gqa and query.dtype == k_cache.dtype == v_cache.dtype == torch.bfloat16)
+    lengths = seq_lens.tolist() if eligible else []
+    if eligible:
+        # Bound the padded gather to the tested 12K input + generation envelope.
+        eligible = len(lengths) == batch and min(lengths) > 0 and max(lengths) <= 13100
+    if not eligible:
+        return catalog.resolve("reference.attn.decode@1")(
+            query, output, k_cache, v_cache, req_to_token, req_pool_indices, seq_lens,
+            scaling, enable_gqa, causal)
+
+    columns = torch.arange(max(lengths), device=query.device)
+    valid = columns[None, :] < seq_lens[:, None]
+    slots = req_to_token[req_pool_indices.long()[:, None], columns]
+    # Unused positions may contain stale slot ids. Gather a valid token and mask it.
+    slots = torch.where(valid, slots, slots[:, :1]).long()
+    keys = k_cache[slots].transpose(1, 2)
+    values = v_cache[slots].transpose(1, 2)
+    result = torch.nn.functional.scaled_dot_product_attention(
+        query.unsqueeze(2), keys, values, attn_mask=valid[:, None, None, :], enable_gqa=True, scale=scaling)
+    output.copy_(result.squeeze(2))
+    return output
+
+
 class Unit:
     def __init__(self, ctx, config):
         name = "moe.w8a8_experts@1"
@@ -341,6 +369,10 @@ class Unit:
         if mode not in ("auto", "baseline", "p71", "skip_routed", "packed", "grouped", "gmm", "planned"):
             raise ValueError(f"unknown w8a8.p71_mode: {mode}")
         npu = any("npu" in dev.capabilities for dev in ctx.platform.devices())
+        if npu and config.get("attn.batched_sdpa"):
+            register(Implementation(Solution("ascend.batched_sdpa", "attn.decode@1",
+                                             __name__ + ":batched_attention_decode", requires=["npu"]),
+                                    partial(batched_attention_decode, catalog=ctx.use("kernels.catalog@1"))))
         cloud = config.get("gdn.cloud_v2")
         aligned = config.get("gdn.aligned_decode")
         if cloud and aligned:

@@ -139,3 +139,23 @@ def test_aligned_gdn_keeps_rows_and_state_slots_independent():
         assert torch.equal(output, torch.cat(pieces, dim=1))
         torch.testing.assert_close(batched, individual, atol=5e-7, rtol=1e-6)
         assert torch.equal(batched[1::2], original[1::2])
+
+
+def test_batched_attention_uses_only_the_live_slots_of_each_row():
+    rng = torch.Generator().manual_seed(83)
+    q = torch.randn(2, 6, 256, generator=rng).bfloat16()
+    k, v = torch.randn(2, 12, 1, 256, generator=rng).bfloat16()
+    k[0].fill_(float("nan"))
+    v[0].fill_(float("nan"))
+    table = torch.tensor([[2, 5, 9, 8], [3, 1, 99, -75]])
+    rows = torch.tensor([1, 0])
+    lengths = torch.tensor([2, 4])
+    output = torch.empty_like(q)
+    result = unit.batched_attention_decode(q, output, k, v, table, rows, lengths,
+                                           enable_gqa=True, catalog=None)
+    assert result is output
+    for i, length in enumerate(lengths.tolist()):
+        slots = table[rows[i], :length]
+        expected = torch.nn.functional.scaled_dot_product_attention(
+            q[i, :, None], k[slots].transpose(0, 1), v[slots].transpose(0, 1), enable_gqa=True)
+        assert torch.allclose(output[i], expected.squeeze(1), atol=.016, rtol=.01)
