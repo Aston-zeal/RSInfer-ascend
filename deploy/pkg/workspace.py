@@ -69,8 +69,6 @@ def workspace_lock(workspace: Path) -> Generator[None]:
     (no ``rsinfer.lock.toml`` and no ``engine/``) when releasing, cleans up the empty
     directory and ``.rsinfer.lock`` so failed installs leave no stray artifacts on disk.
     """
-    import fcntl
-
     ws = workspace.resolve()
     with _THREAD_LOCKS_GUARD:
         tlock = _THREAD_LOCKS.setdefault(ws, threading.RLock())
@@ -88,13 +86,18 @@ def workspace_lock(workspace: Path) -> Generator[None]:
         lock_file = ws / _LOCK_FILENAME
         fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o644)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX)
             _PROCESS_LOCK_DEPTH[ws] = 1
             try:
                 yield
             finally:
                 _PROCESS_LOCK_DEPTH.pop(ws, None)
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                # Closing fd releases both POSIX and Windows locks.
         finally:
             os.close(fd)
             if not existed_before and not (ws / LOCKFILE_NAME).exists() and not (ws / "engine").exists():

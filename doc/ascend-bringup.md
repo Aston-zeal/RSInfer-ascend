@@ -78,3 +78,15 @@ PYTHONPATH=engine python doc/evaluations/qwen_w8a8_ab.py "$FIXTURE" result.json 
 另一次回放用 skewed JSON 和 `--pattern skewed`。驱动从夹具中取活跃非零输入与专家权重，扩展到 14 行和目标 2560/640 维度，并生成可复现的 router 权重。它只创建一次含 `model.layers.0.mlp.gate.weight` 和逐专家 `{gate,up,down}_proj.{weight,weight_scale}` 的 safetensors。两个 worker 实例分别通过原模型的加载器将相同文件装入，再调用同一个模型方法。报告包含文件摘要、实际路由、catalog 选择、采样和逐元素误差。
 
 在 A3 配好 torch_npu 并编译 P71 后，同一回放命令增加 `--device npu --p71-library /absolute/path/to/candidate.so`。A 使用 NPU 原生 gate/up，B 加载自定义算子。两臂复用相同输入、router、量化、down 和 combine。模型单元本身也使用同一 catalog，启动配置中 A 的 `w8a8.p71_library` 为空，B 填库路径。此回放验收一层的数值正确性，真实模型权重及服务性能需要独立测量。
+
+### 从安装工作区验证混合注意力整模
+
+以下命令从上述同一固定版本的干净包仓库起步。两个补丁分别适配 Qwen 路由层和 eager 依赖包。生成的单 rank 工作区包含参考算子、W8A8、公共层、KV/GDN 状态和调度策略。
+
+```sh
+git -C "$PKGS" apply "$PWD/deploy/packages/kernels-w8a8/p71/qwen38-w8a8.patch" "$PWD/deploy/packages/qwen-eager-dependencies.patch"
+python deploy/rsinfer.py pkg install qwen38 ./deploy/packages/kernels-w8a8 --registry "$PKGS/packages" --device npu --offline --no-recommends --mode copy -w ./ws-qwen
+OMP_NUM_THREADS=1 python doc/evaluations/qwen_eager_acceptance.py ./ws-qwen ./cpu-result --http-port 18880
+```
+
+Linux 上 `--http-port` 会启动实际的本机 HTTP 服务并在验收后停止。Windows 可省略该参数运行整模 worker 验收。脚本生成四层小权重，覆盖三层 GDN、一层 paged attention 和每层两个 W8A8 专家。它以 HF 的 CPU 模型和独立逐专家计算为参考，对照整段及分块 prefill 之后连续 decode 的 logits、token 及使用中的缓存。结果写入新目录的 result.json。在已配置的 NPU 环境，对同一命令添加 `--device npu` 并给一个新的结果目录，验收原生 NPU 专家路径；P71 专项验收仍使用上节的 2560/640 形状。

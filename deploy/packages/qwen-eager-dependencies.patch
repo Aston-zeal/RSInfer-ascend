@@ -1,0 +1,91 @@
+diff --git a/packages/kernels/reference/package.toml b/packages/kernels/reference/package.toml
+index 4783746..f1f9b75 100644
+--- a/packages/kernels/reference/package.toml
++++ b/packages/kernels/reference/package.toml
+@@ -8,7 +8,7 @@ tags = ["kernels", "reference", "cpu", "cuda"]
+ [compat]
+ rsinfer = ">=0.1.0,<1.0.0"
+ python = ">=3.12"
+-devices = ["cpu", "cuda"]
++devices = ["cpu", "cuda", "npu"]
+ 
+ [provides]
+ services = []
+diff --git a/packages/layers/common/package.toml b/packages/layers/common/package.toml
+index 015d8f3..4315217 100644
+--- a/packages/layers/common/package.toml
++++ b/packages/layers/common/package.toml
+@@ -8,7 +8,7 @@ tags = ["layers", "embedding", "sampler"]
+ [compat]
+ rsinfer = ">=0.1.0,<1.0.0"
+ python = ">=3.12"
+-devices = ["cpu", "cuda"]
++devices = ["cpu", "cuda", "npu"]
+ 
+ [provides]
+ services = ["layers.embedding@1", "layers.sampler@1"]
+diff --git a/packages/layers/std/package.toml b/packages/layers/std/package.toml
+index 5097a4e..b17be42 100644
+--- a/packages/layers/std/package.toml
++++ b/packages/layers/std/package.toml
+@@ -8,7 +8,7 @@ tags = ["layers", "attention", "gdn", "linear", "norm", "rope", "activation"]
+ [compat]
+ rsinfer = ">=0.1.0,<1.0.0"
+ python = ">=3.12"
+-devices = ["cpu", "cuda"]
++devices = ["cpu", "cuda", "npu"]
+ 
+ [provides]
+ services = ["layers.activation@1", "layers.attn@1", "layers.gdn@1", "layers.linear@1", "layers.norm@1", "layers.rope@1"]
+diff --git a/packages/policies/fcfs/package.toml b/packages/policies/fcfs/package.toml
+index f8a6ea6..5fc70b7 100644
+--- a/packages/policies/fcfs/package.toml
++++ b/packages/policies/fcfs/package.toml
+@@ -8,7 +8,7 @@ tags = ["policy", "scheduler", "fcfs"]
+ [compat]
+ rsinfer = ">=0.1.0,<1.0.0"
+ python = ">=3.12"
+-devices = ["cpu", "cuda"]
++devices = ["cpu", "cuda", "npu"]
+ 
+ [provides]
+ services = ["policy.order@1"]
+diff --git a/packages/policies/prefill-first/package.toml b/packages/policies/prefill-first/package.toml
+index 80e7af3..6561303 100644
+--- a/packages/policies/prefill-first/package.toml
++++ b/packages/policies/prefill-first/package.toml
+@@ -8,7 +8,7 @@ tags = ["policy", "scheduler", "prefill"]
+ [compat]
+ rsinfer = ">=0.1.0,<1.0.0"
+ python = ">=3.12"
+-devices = ["cpu", "cuda"]
++devices = ["cpu", "cuda", "npu"]
+ 
+ [provides]
+ services = ["policy.compose@1"]
+diff --git a/packages/states/gdn-slots/package.toml b/packages/states/gdn-slots/package.toml
+index b54052e..c54daa2 100644
+--- a/packages/states/gdn-slots/package.toml
++++ b/packages/states/gdn-slots/package.toml
+@@ -8,7 +8,7 @@ tags = ["state", "gdn", "mamba", "recurrent", "ssm"]
+ [compat]
+ rsinfer = ">=0.1.0,<1.0.0"
+ python = ">=3.12"
+-devices = ["cpu", "cuda"]
++devices = ["cpu", "cuda", "npu"]
+ 
+ [provides]
+ services = ["state.gdn.slots@1"]
+diff --git a/packages/states/kv-paged/package.toml b/packages/states/kv-paged/package.toml
+index 3d67b6f..6937e42 100644
+--- a/packages/states/kv-paged/package.toml
++++ b/packages/states/kv-paged/package.toml
+@@ -8,7 +8,7 @@ tags = ["state", "kv", "paged", "cache"]
+ [compat]
+ rsinfer = ">=0.1.0,<1.0.0"
+ python = ">=3.12"
+-devices = ["cpu", "cuda"]
++devices = ["cpu", "cuda", "npu"]
+ 
+ [provides]
+ services = ["state.kv.paged@1"]
