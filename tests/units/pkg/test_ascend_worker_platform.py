@@ -4,6 +4,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from executors.pytorch.unit import Mark
+
 from core.common.ids import HostId, Identity, ProcId
 from core.nodeagent.agent import child_env
 from core.supervisor.protocol import ProcSpec
@@ -38,3 +40,21 @@ def test_hccl_group_uses_device_for_warmup() -> None:
         dist.new_group.assert_called_once_with([0, 1], backend="hccl")
         zeros.assert_called_once_with(1, device="npu")
         dist.all_reduce.assert_called_once_with(zeros.return_value, group=group.device_group)
+
+def test_npu_step_timing_uses_stream_events() -> None:
+    device = Mock(type="npu")
+    backend = Mock()
+    start, end = Mock(), Mock()
+    backend.Event.side_effect = [start, end]
+    end.query.side_effect = [False, True]
+    start.elapsed_time.return_value = 1.25
+    with patch("torch.get_device_module", return_value=backend):
+        first, last = Mark(device), Mark(device)
+    assert backend.Event.call_count == 2
+    backend.Event.assert_called_with(enable_timing=True)
+    backend.current_stream.assert_called_with(device)
+    end.record.assert_called_once_with(backend.current_stream.return_value)
+    assert not last.passed()
+    last.wait()
+    end.synchronize.assert_called_once_with()
+    assert last.passed() and first.us_until(last) == 1250.0

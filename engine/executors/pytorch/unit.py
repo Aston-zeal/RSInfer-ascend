@@ -62,15 +62,19 @@ _EVENT_RING_SIZE = 32
 
 
 class Mark:
-    """A point in the device work of the steps: a timing CUDA event recorded on the stream, so it
+    """A point in the device work of the steps: a CUDA or NPU timing event recorded on the stream, so it
     is passed when the device gets there; on the CPU, where that work runs inside ``submit``, the
     host clock when it is made."""
 
     def __init__(self, device: torch.device, event: torch.cuda.Event | None = None) -> None:
-        self.event = (event if event is not None else torch.cuda.Event(enable_timing=True)) if device.type == "cuda" else None
         self.at = 0.0
-        if self.event is not None:
-            self.event.record(torch.cuda.current_stream(device))
+        self.event = event
+        if device.type in ("cuda", "npu"):
+            backend = torch.get_device_module(device)
+            if self.event is None:
+                self.event = backend.Event(enable_timing=True)
+            assert self.event is not None
+            self.event.record(backend.current_stream(device))
         else:
             self.at = time.perf_counter()
 
