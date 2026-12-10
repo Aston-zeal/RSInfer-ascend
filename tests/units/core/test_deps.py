@@ -25,6 +25,7 @@ from core.sourcetree import read_tree
 from core.supervisor import HostSpec, Mesh, RankPlacement, RoleSpec, Topology
 from core.supervisor.topology import desired_procs
 from core.supervisor.protocol import ProcIntrospection, ReadRecord, UnitBrief
+from platforms import PLATFORMS
 from tests.framework.support import manifest_toml, write_tree
 from unit.runtime import DerivedArtifact, InstanceState
 
@@ -373,8 +374,11 @@ def test_a_platform_change_restarts_the_role_processes(tmp_path: Path) -> None:
     assert [d.platform for d in desired_procs(eager).values()] == ["torch_eager"]
     cuda = replace(eager, roles=[replace(r, platform_options={"cuda": 1}) for r in eager.roles])
     assert [pa.proc for pa in only_restarts(Case(tmp_path / "2", topo=cuda).plan())] == [W0]
+    ascend = replace(base, roles=[replace(r, platform="ascend_eager") for r in base.roles])
+    assert [pa.proc for pa in only_restarts(Case(tmp_path / "ascend", topo=ascend).plan())] == [W0]
+    assert [d.platform for d in desired_procs(ascend).values()] == ["ascend_eager"]
     bad = replace(base, roles=[replace(r, platform="tpu") for r in base.roles])
-    assert bad.check() == ["role worker names an unknown platform 'tpu'; known: ['fake', 'torch_eager', 'cuda_graph']"]
+    assert bad.check() == [f"role worker names an unknown platform 'tpu'; known: {list(PLATFORMS)}"]
 
 
 def only_restarts(p: ActionPlan | Failed) -> list[ProcActions]:
