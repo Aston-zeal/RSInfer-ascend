@@ -121,7 +121,7 @@ def replay_rows(directory: Path, groups: list[dict[str, Any]], hw: dict[str, Any
 
 
 def build(profile: Path, hardware: Path | None, replay: Path | None) -> dict[str, Any]:
-    hw = (json.loads(hardware.read_text(encoding="utf-8-sig")) if hardware else
+    hw: dict[str, Any] = (json.loads(hardware.read_text(encoding="utf-8-sig")) if hardware else
           dict(name="A3 单 die · 情景假设", hbm_tb_s=1.6, peak_tops={"INT8": 560}))
     hw["hbm_tb_s"] = positive(hw["hbm_tb_s"])
     hw["peak_tops"] = {k.upper(): positive(v) for k, v in hw["peak_tops"].items()}
