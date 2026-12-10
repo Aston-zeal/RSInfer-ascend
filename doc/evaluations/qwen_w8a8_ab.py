@@ -89,7 +89,13 @@ def main():
     parser.add_argument("--device", choices=["cpu", "npu"], default="cpu")
     parser.add_argument("--p71-library", type=Path)
     parser.add_argument("--live-cycle", action="store_true", help="Run baseline, P71 and restored baseline on one resident worker")
+    parser.add_argument("--timing-steps", type=int, default=0, help="Measure repeated local worker steps after three warmups per arm")
+    parser.add_argument("--packed-trial", action="store_true", help="Include the NPU packed gate/up and a restored baseline")
     args = parser.parse_args()
+    if args.packed_trial and not (args.device == "npu" and args.live_cycle):
+        parser.error("--packed-trial requires a live NPU cycle")
+    if args.timing_steps < 0 or (args.timing_steps and not args.live_cycle):
+        parser.error("--timing-steps requires --live-cycle and a nonnegative count")
     npu = args.device == "npu"
     if npu != bool(args.p71_library):
         parser.error("NPU A/B requires --device npu and --p71-library together")
@@ -109,7 +115,7 @@ def main():
         tokens = {"tokens": list(range(len(hidden)))}
         cycle = replay(tokens, args.device, native_npu=npu, p71_library=args.p71_library,
                        cpu_p71=not npu, inputs=inputs, model_unit=HERE / "qwen_w8a8_layer",
-                       live_cycle=True) if args.live_cycle else None
+                       live_cycle=True, timing_steps=args.timing_steps, packed_trial=args.packed_trial) if args.live_cycle else None
         for arm in (cycle if cycle else ("baseline", "candidate")):
             candidate = arm == "candidate"
             solution = (("ascend.p71_gate_up" if candidate else "ascend.native_experts") if npu else
@@ -125,7 +131,7 @@ def main():
             assert result["tokens_per_expert"] == ([0, 0] if arm == "skip" else ids.flatten().bincount(minlength=2).tolist())
             assert result["worker"]["sampled_tokens"] == oracle.argmax(-1).tolist()
             report["arms"][arm] = {**result, "max_abs_error": float((observed - oracle).abs().max())}
-            if arm in ("restored", "after_skip"):
+            if arm in ("restored", "after_skip", "after_packed"):
                 torch.testing.assert_close(observed, baseline, rtol=0, atol=0)
             elif candidate:
                 torch.testing.assert_close(observed, baseline, rtol=1e-6, atol=1e-6)

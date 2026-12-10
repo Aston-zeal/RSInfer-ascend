@@ -14,4 +14,4 @@ services = ["kernels.catalog@1"]
 
 "w8a8.cpu_p71_replay" = { type = "bool", default = false, binding = "startup", doc = "Replay P71 tile arithmetic on a CPU worker." }
 
-"w8a8.p71_mode" = { type = "str", default = "auto", binding = "startup", doc = "Select auto (legacy behavior), baseline, p71, or diagnostic skip_routed. A control apply reloads the kernel unit at the update barrier." }
+"w8a8.p71_mode" = { type = "str", default = "auto", binding = "startup", doc = "Select auto (legacy behavior), baseline, p71, packed, or diagnostic skip_routed. A control apply reloads the kernel unit at the update barrier." }

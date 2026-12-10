@@ -106,7 +106,7 @@ def manifest(directory):
 
 @torch.inference_mode()
 def replay(case, backend, units_root=UNITS, expected_solution=None, p71_library=None, *,
-           inputs=fixture_inputs, model_unit=HERE / "w8a8_fixture", cpu_p71=False, native_npu=False, live_cycle=False):
+           inputs=fixture_inputs, model_unit=HERE / "w8a8_fixture", cpu_p71=False, native_npu=False, live_cycle=False, timing_steps=0, packed_trial=False):
     size = len(case["tokens"])
     proc = ProcId("local", "worker", 0)
     if p71_library or native_npu:
@@ -144,8 +144,10 @@ def replay(case, backend, units_root=UNITS, expected_solution=None, p71_library=
 
             def run_step(step, requested):
                 with runtime.lookup("kernels.catalog@1").recording() as used:
+                    start = perf_counter()
                     loop.step()
                     epoch = loop.quiesce()
+                    elapsed = (perf_counter() - start) * 1000
                 results = [r for r in streams.results if (r.schema, r.rank, r.epoch) == (STEP_RESULT, 0, step)]
                 if epoch != step or len(results) != 1:
                     raise RuntimeError("worker failed to complete the expert decode step")
@@ -163,7 +165,7 @@ def replay(case, backend, units_root=UNITS, expected_solution=None, p71_library=
                 solution = requested or ("ascend.p71_gate_up" if p71_library else default_solution)
                 if used != {solution}:
                     raise RuntimeError(f"expected {solution}, worker ran {used}")
-                return {"input_sha256": digest, "gemm_backend": "npu" if p71_library or native_npu else backend, "outputs": sampler.outputs,
+                return {**({"step_elapsed_ms": elapsed} if timing_steps else {}), "input_sha256": digest, "gemm_backend": "npu" if p71_library or native_npu else backend, "outputs": sampler.outputs,
                         "tokens_per_expert": runtime.lookup("model@1").counts,
                         **getattr(runtime.lookup("model@1"), "evidence", {}),
                         "worker": {"epoch": epoch, "phase": "decode", "solution": solution,
@@ -173,16 +175,32 @@ def replay(case, backend, units_root=UNITS, expected_solution=None, p71_library=
                 return run_step(1, expected_solution)
             baseline = "ascend.native_experts" if native_npu else "reference.w8a8_experts"
             candidate = "ascend.p71_gate_up" if native_npu else "cpu.p71_tiles"
-            arms = {"baseline": run_step(1, baseline)}
+            epoch = 1
+            def measure(result, solution):
+                nonlocal epoch
+                samples = []
+                if timing_steps:
+                    for i in range(timing_steps + 3):
+                        epoch += 1
+                        streams.plans.append(step_record(size, epoch))
+                        measured = run_step(epoch, solution)
+                        if i >= 3:
+                            samples.append(measured["step_elapsed_ms"])
+                    result["replay_step_ms"] = samples
+                return result
+
+            arms = {"baseline": measure(run_step(epoch, baseline), baseline)}
             reload = ReloadPlan(units_to_reload=[next(u for u in plan.units if u.id == "kernels.w8a8")])
             from experiment_flags import desired_mode
             flags = Path(directory)
-            for step, (filename, arm, solution) in enumerate((
+            for filename, arm, solution in (
                     ("p71.enabled", "candidate", candidate), ("p71.enabled", "restored", baseline),
                     ("jump_moe.enabled", "skip", "diagnostic.skip_routed"),
-                    ("jump_moe.enabled", "after_skip", baseline)), start=2):
+                    ("jump_moe.enabled", "after_skip", baseline),
+                    *([("packed.enabled", "packed", "ascend.packed_gate_up"),
+                       ("packed.enabled", "after_packed", baseline)] if packed_trial else [])):
                 marker = flags / filename
-                if arm in ("candidate", "skip"):
+                if arm in ("candidate", "skip", "packed"):
                     marker.touch()
                 else:
                     marker.unlink()
@@ -192,8 +210,9 @@ def replay(case, backend, units_root=UNITS, expected_solution=None, p71_library=
                 elapsed = (perf_counter() - start) * 1000
                 if change.loaded != ["kernels.w8a8"] or change.unloaded != ["kernels.w8a8"]:
                     raise RuntimeError(f"unexpected reload scope: {change}")
-                streams.plans.append(step_record(size, step))
-                arms[arm] = run_step(step, solution)
+                epoch += 1
+                streams.plans.append(step_record(size, epoch))
+                arms[arm] = measure(run_step(epoch, solution), solution)
                 arms[arm]["local_reload_ms"] = elapsed
             return arms
         finally:

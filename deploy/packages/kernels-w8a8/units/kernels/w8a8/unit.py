@@ -72,7 +72,7 @@ def routed_experts(tokens, scales, expert_ids, probabilities, active, weights, *
         if paired is None:
             gate, up = project(values, steps, "gate"), project(values, steps, "up")
         else:
-            gate_acc, up_acc = paired(values, weights["gate"][expert], weights["up"][expert])
+            gate_acc, up_acc = paired(values, weights["gate"][expert], weights["up"][expert], expert)
             gate = gate_acc.float() * steps * weights["gate_scales"][expert]
             up = up_acc.float() * steps * weights["up_scales"][expert]
         hidden = torch.nn.functional.silu(gate) * up
@@ -106,20 +106,33 @@ def cpu_p71_experts(*args):
     def launch(rows, gate, up):
         return integer_matmul(rows, torch.cat((gate, up)))
 
-    return routed_experts(*args, paired=partial(paired_tiles, launch=launch))
+    return routed_experts(*args, paired=lambda rows, gate, up, expert: paired_tiles(rows, gate, up, launch))
 
 
-def p71_pair(rows, gate, up):
+def p71_pair(rows, gate, up, expert=None):
     torch_npu = import_module("torch_npu")
 
     def nd(t):
         return torch_npu.npu_format_cast(t.contiguous(), 2)
 
-    return paired_tiles(nd(rows), nd(gate), nd(up), torch.ops.rsinfer_ascend.p71_gate_up)
+    return paired_tiles(nd(rows), nd(gate), nd(up), launch=torch.ops.rsinfer_ascend.p71_gate_up)
 
 
 def p71_experts(*args):
     return routed_experts(*args, matmul=npu_matmul, paired=p71_pair)
+
+
+def packed_experts(tokens, scales, expert_ids, probabilities, active, weights):
+    packed = weights["gate_up"]
+    torch_npu = import_module("torch_npu")
+    ones = torch.ones(packed.size(1), dtype=torch.float32, device=packed.device)
+
+    def pair(rows, gate, up, expert):
+        acc = torch_npu.npu_quant_matmul(rows, packed[expert].T, ones, output_dtype=torch.int32)
+        return acc.chunk(2, dim=1)
+
+    return routed_experts(tokens, scales, expert_ids, probabilities, active, weights,
+                          matmul=npu_matmul, paired=pair)
 
 
 def native_experts(*args):
@@ -143,13 +156,18 @@ class Unit:
         register(Definition(shared, "Single sigmoid-gated W8A8 shared expert", ref_shared, Tolerance(1e-6, 1e-6)))
         register(Implementation(Solution(ref_shared, shared, __name__ + ":routed_experts"), routed_experts))
         mode = config["w8a8.p71_mode"]
-        if mode not in ("auto", "baseline", "p71", "skip_routed"):
+        if mode not in ("auto", "baseline", "p71", "skip_routed", "packed"):
             raise ValueError(f"unknown w8a8.p71_mode: {mode}")
         npu = any("npu" in dev.capabilities for dev in ctx.platform.devices())
         cpu_candidate = config["w8a8.cpu_p71_replay"]
         path = config["w8a8.p71_library"]
         if mode == "p71" and not (path if npu else cpu_candidate):
             raise ValueError("p71 mode requires a P71 library on NPU or cpu_p71_replay on CPU")
+        if mode == "packed":
+            if not npu:
+                raise ValueError("packed mode requires an NPU and packed Qwen expert weights")
+            register(Implementation(Solution("ascend.packed_gate_up", name, __name__ + ":packed_experts",
+                                             requires=["npu"]), packed_experts))
         if mode == "skip_routed":
             register(Implementation(Solution("diagnostic.skip_routed", name, __name__ + ":skip_routed"), skip_routed))
         if cpu_candidate and mode in ("p71", "auto"):
@@ -174,6 +192,6 @@ class Unit:
             if path and mode in ("auto", "p71"):
                 register(Implementation(Solution("ascend.p71_gate_up", name, __name__ + ":p71_experts",
                                                  requires=["npu"]), p71_experts))
-            elif mode != "skip_routed":
+            elif mode in ("auto", "baseline"):
                 register(Implementation(Solution("ascend.native_experts", name, __name__ + ":native_experts",
                                                  requires=["npu"]), native_experts))

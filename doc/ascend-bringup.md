@@ -142,3 +142,5 @@ python doc/evaluations/experiment_flags.py --run "$RUN" --flags "$FLAGS"
 在另一终端执行 `touch "$FLAGS/p71.enabled"` 或 `touch "$FLAGS/jump_moe.enabled"`，删除当前标记即恢复 baseline。两个标记同时存在会报告冲突并保留已有配置。每次改动后等待 `status.json` 的 mode 与请求相同且 state 为 ready，检查 workers 中的目标进程。监视器在 dry-run 后通过 control apply 提交，再从各 worker 的 introspection 读回配置。压测期间让监视器独占该配置键。ready 表示配置已确认；具体请求使用的算子另由 catalog 回放核验。
 
 jump_moe 在所有调用该 W8A8 路由专家实现的位置返回零贡献，保留路由、共享专家及外层残差路径。这个开关用于诊断该段耗时；精度验收使用 P71 与恢复后的基线。
+
+A3 的原生双投影候选通过 `packed.enabled` 选择。Qwen 加载器把 checkpoint 中每个 routed expert 的 gate 和 up 写入同一个 INT8 缓冲区的两个切片，基线与 P71 各自读取对应视图。packed 路径执行一次量化矩阵乘法并拆出两路 INT32 输出。使用配套的 Qwen 补丁后，NPU 的 `--live-cycle --packed-trial --timing-steps 60` 会额外测量该候选和恢复后的基线。每组预热三步，记录单层 worker 从取步到同步完成的耗时，包含回放采样开销。

@@ -98,7 +98,7 @@ index 3db7b97..ea4ed87 100644
              num_hidden_layers=d["num_hidden_layers"], num_attention_heads=d["num_attention_heads"],
              num_key_value_heads=d["num_key_value_heads"],
 diff --git a/packages/models/qwen38/units/models/qwen38/unit.py b/packages/models/qwen38/units/models/qwen38/unit.py
-index c20e610..1889096 100644
+index c20e610..58b67db 100644
 --- a/packages/models/qwen38/units/models/qwen38/unit.py
 +++ b/packages/models/qwen38/units/models/qwen38/unit.py
 @@ -28,6 +28,7 @@ import torch
@@ -200,7 +200,7 @@ index c20e610..1889096 100644
                  default_weight_loader(params_dict[name], loaded_weight)
              loaded_params.add(name)
 +        for key, seen in slices.items():
-+            if len(seen) != params_dict[key].shape[0]:
++            if len(seen) != params_dict[key].shape[0] * (2 if key.endswith(".experts.gate_up") else 1):
 +                raise ValueError(f"incomplete expert slices for {key}")
 +            loaded_params.add(key)
          return loaded_params
@@ -258,10 +258,10 @@ index e3c46e3..ecfd6dc 100644
 +"qwen.expert_parallel" = {type="bool", default=false, binding="startup", doc="Shard routed experts across a single scheduling domain."}
 diff --git a/packages/models/qwen38/units/models/qwen38/w8a8.py b/packages/models/qwen38/units/models/qwen38/w8a8.py
 new file mode 100644
-index 0000000..adcee6b
+index 0000000..f1f794b
 --- /dev/null
 +++ b/packages/models/qwen38/units/models/qwen38/w8a8.py
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,92 @@
 +"""Single-rank routed SwiGLU experts with dynamic symmetric activation quantization."""
 +import re
 +
@@ -278,8 +278,11 @@ index 0000000..adcee6b
 +        result.append(WeightDecl(prefix + "shared_expert_gate.weight", (1, hidden), dtype))
 +        banks.append(("shared_expert.", 1, cfg.shared_expert_intermediate_size))
 +    for bank, count, width in banks:
++        if bank == "experts.":
++            result.append(WeightDecl(prefix + bank + "gate_up", (count, 2 * width, hidden), "i8"))
 +        for name, (out, inp) in {"gate": (width, hidden), "up": (width, hidden), "down": (hidden, width)}.items():
-+            result.append(WeightDecl(prefix + bank + name, (count, out, inp), "i8"))
++            if bank != "experts." or name == "down":
++                result.append(WeightDecl(prefix + bank + name, (count, out, inp), "i8"))
 +            result.append(WeightDecl(prefix + bank + name + "_scales", (count, out), "f32"))
 +    return result
 +
@@ -297,12 +300,20 @@ index 0000000..adcee6b
 +    if shared:
 +        prefix = prefix.replace(".mlp.experts.", ".mlp.shared_expert.")
 +    key = prefix + projection + ("_scales" if kind == "weight_scale" else "")
++    packed = not shared and projection in ("gate", "up") and kind == "weight"
++    if packed:
++        key = prefix + "gate_up"
 +    if key not in tensors:
 +        return False
 +    expert = int(index) - (0 if shared else start)
 +    if not 0 <= expert < len(tensors[key]):
 +        raise ValueError(f"expert index outside this rank: {name}")
 +    target = tensors[key][expert]
++    slot = expert
++    if packed:
++        half = int(projection == "up")
++        target = target.chunk(2, dim=0)[half]
++        slot = 2 * expert + half
 +    if kind == "weight_scale" and value.shape == (*target.shape, 1):
 +        value = value.squeeze(-1)
 +    if (target.shape != value.shape or
@@ -310,10 +321,10 @@ index 0000000..adcee6b
 +            (kind == "weight_scale" and not value.is_floating_point())):
 +        raise ValueError(f"invalid W8A8 tensor {name}: {value.dtype} {value.shape}")
 +    seen = slices.setdefault(key, set())
-+    if expert in seen:
++    if slot in seen:
 +        raise ValueError(f"duplicate checkpoint tensor {name}")
 +    target.copy_(value)
-+    seen.add(expert)
++    seen.add(slot)
 +    return True
 +
 +
@@ -328,6 +339,7 @@ index 0000000..adcee6b
 +    tokens = (hidden / steps).round().clamp(-127, 127).to(torch.int8)
 +    active = torch.ones(x.shape[0], device=x.device, dtype=torch.bool)
 +    experts = {k.removeprefix("mlp.experts."): v for k, v in weights.items() if k.startswith("mlp.experts.")}
++    experts["gate"], experts["up"] = experts["gate_up"].chunk(2, dim=1)
 +    if group is not None:
 +        local = ids - start
 +        ids = torch.where((local >= 0) & (local < len(experts["gate"])), local, -1)
