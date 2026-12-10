@@ -18,9 +18,11 @@ vLLM's level-2 sleep does; contents a ``refit`` put there are gone then.
 from __future__ import annotations
 
 import glob
+import json
 import os
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path, PureWindowsPath
 from types import MappingProxyType
 from typing import Any
 
@@ -35,29 +37,54 @@ META_DTYPES = MappingProxyType({"bf16": torch.bfloat16, "f16": torch.float16, "f
                                 "i8": torch.int8, "u8": torch.uint8, "i32": torch.int32, "i64": torch.int64})
 
 
-def safetensors_files(path: str) -> list[str]:
-    """``DefaultModelLoader._prepare_weights`` for a local path: the file itself, or every
-    ``*.safetensors`` of the directory but ``consolidated.safetensors`` when others exist."""
+def checkpoint_shards(path: str, wants: Callable[[str], bool] | None = None) -> dict[str, list[str] | None]:
+    """Resolve authoritative HF weight-map entries; unindexed checkpoints use shard headers."""
     if os.path.isfile(path):
-        return [path]
+        return {path: None}
+    index = Path(path) / "model.safetensors.index.json"
+    if index.exists():
+        manifest = json.loads(index.read_bytes())
+        mapping = manifest.get("weight_map") if isinstance(manifest, dict) else None
+        if not isinstance(mapping, dict) or not mapping:
+            raise ValueError(f"missing or empty weight_map in {index}")
+        selected: dict[str, list[str]] = {}
+        for name, shard in mapping.items():
+            if (not name or not isinstance(shard, str) or not shard.endswith(".safetensors")
+                    or PureWindowsPath(shard).anchor or ".." in PureWindowsPath(shard).parts):
+                raise ValueError(f"invalid tensor or shard path in {index}: {name!r} -> {shard!r}")
+            if wants is None or wants(name):
+                selected.setdefault(os.path.join(path, shard), []).append(name)
+        for filename in selected:
+            if not os.path.isfile(filename):
+                raise FileNotFoundError(f"{index} references missing shard {filename}")
+        return dict(selected)
     files = sorted(glob.glob(os.path.join(path, "*.safetensors")))
     files = [f for f in files if not f.endswith("consolidated.safetensors")] or files
     if not files:
         raise FileNotFoundError(f"no *.safetensors in {path}")
-    return files
+    return dict.fromkeys(files)
 
 
-def safetensors_weights_iterator(hf_weights_files: Sequence[str], wants: Callable[[str], bool] | None = None,
+def safetensors_files(path: str) -> list[str]:
+    """Return the shard list for package callers that manage their own tensor selection."""
+    return list(checkpoint_shards(path))
+
+
+def safetensors_weights_iterator(hf_weights_files: str | Sequence[str], wants: Callable[[str], bool] | None = None,
                                  rows: Callable[[str], tuple[int, int] | None] | None = None
                                  ) -> Iterator[tuple[str, torch.Tensor]]:
-    """Iterate over the weights in the model safetensor files; with ``wants``, only over the tensors
-    whose names it takes, the others not read (a model cut to its first layers on a checkpoint of
-    hundreds of GiB); with ``rows``, of a tensor it names only those rows (a rank's part of a table
-    of tens of GiB)."""
-    for st_file in hf_weights_files:
+    """Read selected tensors and optional row slices. An indexed shard must contain its assigned keys."""
+    shards = (checkpoint_shards(hf_weights_files, wants) if isinstance(hf_weights_files, str)
+              else dict.fromkeys(hf_weights_files))
+    for st_file, names in shards.items():
         with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:  # pyright: ignore[reportUnknownMemberType]
-            for name in f.keys():  # noqa: SIM118
-                if wants is not None and not wants(name):
+            keys = f.keys()
+            if names is not None:
+                missing = set(names).difference(keys)
+                if missing:
+                    raise ValueError(f"indexed weights missing from {st_file}: {sorted(missing)[:8]}")
+            for name in names if names is not None else keys:
+                if names is None and wants is not None and not wants(name):
                     continue
                 part = rows(name) if rows is not None else None
                 if part is None:
@@ -182,7 +209,7 @@ class WeightStore:
             # allow models to filter checkpoint tensors or slice sharded tables before reading.
             owner = getattr(loaders[0], "__self__", None)
             wants, rows = getattr(owner, "wants_weight", None), getattr(owner, "weight_rows", None)
-            loaded = loaders[0](safetensors_weights_iterator(safetensors_files(path), wants, rows), self.tensors)
+            loaded = loaders[0](safetensors_weights_iterator(path, wants, rows), self.tensors)
             missing = sorted(set(self.decls) - loaded)
             if missing:
                 raise RuntimeError(f"the checkpoint at {path} has no weights for {missing[:8]}")
@@ -223,7 +250,7 @@ class Refit:
         self.path = str(args.get("path", self.store.path))
         if self.store.asleep:
             raise RuntimeError("the weights are asleep (holder.sleep): wake the engine first")
-        safetensors_files(self.path)
+        checkpoint_shards(self.path)
 
     def execute(self, args: dict[str, Any]) -> None:
         s = self.store

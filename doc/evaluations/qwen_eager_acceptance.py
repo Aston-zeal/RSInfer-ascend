@@ -104,7 +104,14 @@ def main():
     save_tokenizer(checkpoint, cfg["vocab_size"], eos_in_config=False)
     (checkpoint / "config.json").write_text(json.dumps(cfg))
     weights.update(mtp_tensors(cfg, torch.float32, 15))
-    save_file(weights, str(checkpoint / "model.safetensors"))
+    shards = checkpoint / "shards"
+    shards.mkdir()
+    index = {}
+    for part, keys in enumerate((sorted(weights)[::2], sorted(weights)[1::2]), start=1):
+        relative = f"shards/model-{part:05d}-of-00002.safetensors"
+        save_file({key: weights[key] for key in keys}, str(checkpoint / relative))
+        index.update(dict.fromkeys(keys, relative))
+    (checkpoint / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
     text = "w1 w2 w3 w4 w5"
     prompt = tokenizer.encode(text, add_special_tokens=False)

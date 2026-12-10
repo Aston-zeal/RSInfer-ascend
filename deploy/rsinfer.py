@@ -373,7 +373,7 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
     if args.layers:
         cfg = cut(cfg, args.layers)
     weights = "" if args.dummy else str((args.weights or model).resolve())
-    if weights and not list(Path(weights).glob("*.safetensors")):
+    if weights and not (Path(weights) / "model.safetensors.index.json").is_file() and not list(Path(weights).glob("*.safetensors")):
         print(f"no *.safetensors in {weights}: dummy weights", file=sys.stderr)
         weights = ""
     args.dummy = not weights
