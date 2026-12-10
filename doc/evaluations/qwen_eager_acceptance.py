@@ -63,6 +63,10 @@ def main():
     engine = ws / "engine"
     os.environ["RSINFER_VERIFY_ENGINE"] = str(engine)
     sys.path[:0] = [str(engine), str(ROOT), str(ws / ".rsinfer/packages/qwen38/tests")]
+    sys.path.append(str(ws / ".rsinfer/packages/qwen38"))
+    from recipe import mtp_tensors
+    from core.contracts.columns import Column
+    from msgspec.structs import replace
     from _worker_support import Driver, Worker, hf_greedy, hf_model, tiny_config
     from tests.units.support.tokenizer import save_tokenizer
     from transformers import AutoTokenizer
@@ -88,6 +92,7 @@ def main():
     checkpoint = out / "checkpoint"
     save_tokenizer(checkpoint, cfg["vocab_size"], eos_in_config=False)
     (checkpoint / "config.json").write_text(json.dumps(cfg))
+    weights.update(mtp_tensors(cfg, torch.float32, 15))
     save_file(weights, str(checkpoint / "model.safetensors"))
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
     text = "w1 w2 w3 w4 w5"
@@ -137,6 +142,40 @@ def main():
         finally:
             worker.close()
 
+    report["mtp"] = []
+    for depth in (2, 3):
+        worker = EagerWorker(cfg, platform, **{"weights.path": str(checkpoint), "plan.cuda_graph": "off",
+                             "spec.algorithm": "eagle", "spec.num_steps": depth - 1, "spec.num_draft_tokens": depth})
+        try:
+            driver = Driver(worker)
+            request = driver.add(0, prompt)
+            # Reserve enough pages for all speculation, including discarded draft positions.
+            request.pages = list(range((len(prompt) + len(expected_ids) + depth + driver.page_size - 1) // driver.page_size))
+            executor = worker.service("executor@1")
+            tokens, counts = [], []
+            while len(tokens) < len(expected_ids):
+                prefill = not counts
+                count = len(prompt) if prefill else 1
+                delta, plan, state = driver.records({0: count})
+                step = executor.submit(len(counts) + 1, delta, replace(plan, draft_tokens=depth, next_tokens=Column.of("i64", [-1])), state)
+                sampled = step.finish()
+                block = list(sampled.tokens.values())
+                assert list(sampled.counts.values()) == [len(block)] and 1 <= len(block) <= depth
+                if not prefill:
+                    assert step.counts is not None
+                tokens.extend(block)
+                counts.append(len(block))
+                request.known.extend(block)
+                request.computed += count if prefill else len(block)
+                request.previous = request.in_batch = True
+                driver.full = False
+            assert tokens[:len(expected_ids)] == expected_ids
+            assert 1 in counts[1:] and max(counts[1:]) > 1, counts
+            report["mtp"].append({"verify_width": depth, "accepted_per_decode": counts[1:],
+                                  "tokens": tokens[:len(expected_ids)]})
+        finally:
+            worker.close()
+
     if args.http_port:
         run = out / "run"
         command = [sys.executable, str(ROOT / "deploy/rsinfer.py")]
@@ -182,6 +221,7 @@ def main():
             assert check_request()[0] == updated
             apply(ws)
             restored, _ = check_request()
+            assert restored == before
             subprocess.run(command + ["sleep", "--wait-empty", "--run", str(run)], check=True)
             subprocess.run(command + ["wake", "--run", str(run)], check=True)
             awake, _ = check_request()

@@ -64,7 +64,7 @@ python deploy/packages/kernels-w8a8/p71/verify_device.py "$NEW_PROJECT/build/lib
 
 ### Qwen 稀疏 MLP 的同路径 A/B
 
-模型包在独立的 rsinfer-packages 仓库。将本仓库的补丁应用到该仓库的固定版本，然后使用其中的 qwen38 包和本仓库的 kernels-w8a8 包。保留原有 dense MLP 和 MTP dense MLP 分支。带专家的 decoder MLP 通过 router 计算 FP32 softmax/top-k，按需归一化，动态量化输入，再调用 catalog。当前实现面向单 rank、同构 routed-only SwiGLU 层。完整 Flash-Next 模型的注意力、共享专家及 EP 通信需要另外适配。
+模型包在独立的 rsinfer-packages 仓库。将本仓库的补丁应用到该仓库的固定版本，然后使用其中的 qwen38 包和本仓库的 kernels-w8a8 包。保留原有 dense MLP 和 MTP dense MLP 分支。带专家的 decoder MLP 通过 router 计算 FP32 softmax/top-k，按需归一化，动态量化输入，再调用 catalog。当前实现面向单 rank、同构 SwiGLU 路由层，支持可选的 sigmoid 门控 W8A8 共享专家。完整 Flash-Next 模型的专有注意力及 EP 通信需要另外适配。
 
 从 RSInfer 根目录执行，令 PKGS 指向独立包仓库的干净检出，FIXTURE 指向已有 balanced 或 skewed W8A8 JSON 文件。
 
@@ -89,4 +89,6 @@ python deploy/rsinfer.py pkg install qwen38 ./deploy/packages/kernels-w8a8 --reg
 OMP_NUM_THREADS=1 python doc/evaluations/qwen_eager_acceptance.py ./ws-qwen ./cpu-result --http-port 18880
 ```
 
-Linux 上 `--http-port` 会启动实际的本机 HTTP 服务并在验收后停止。Windows 可省略该参数运行整模 worker 验收。脚本生成四层小权重，覆盖三层 GDN、一层 paged attention 和每层两个 W8A8 专家。它以 HF 的 CPU 模型和独立逐专家计算为参考，对照整段及分块 prefill 之后连续 decode 的 logits、token 及使用中的缓存。结果写入新目录的 result.json。在已配置的 NPU 环境，对同一命令添加 `--device npu` 并给一个新的结果目录，验收原生 NPU 专家路径；P71 专项验收仍使用上节的 2560/640 形状。
+Linux 上 `--http-port` 会启动实际的本机 HTTP 服务并在验收后停止。Windows 可省略该参数运行整模 worker 验收。脚本生成四层小权重，覆盖三层 GDN、一层 paged attention 和每层两个路由专家及一个不同宽度的门控 W8A8 共享专家。它以 HF 的 CPU 模型和独立逐专家计算为参考，对照整段及分块 prefill 之后连续 decode 的 logits、token 及使用中的缓存。结果写入新目录的 result.json。在已配置的 NPU 环境，对同一命令添加 `--device npu` 并给一个新的结果目录，验收原生 NPU 专家路径；P71 专项验收仍使用上节的 2560/640 形状。
+
+HTTP 验收会应用等价的算子修改，在候选初始化中注入失败，再恢复原包、执行 sleep/wake，逐次请求对照 HF 输出和服务标识。整模 worker 还用同一 checkpoint 对照 MTP 验证宽度 2、3 与普通贪心解码。固定合成草稿权重用于覆盖单 token 提交和多 token 提交，接受率仅用于检查执行路径。
