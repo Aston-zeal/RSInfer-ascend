@@ -359,3 +359,7 @@ $A control status                               # 也可以是 introspect（单�
 - 停引擎用 `$A stop --run <目录>`。别自己按命令行找进程杀：`pkill -f` 会匹配到发命令的 shell 自己；`ps | grep` 可能先匹配到外层启动 `serve` 的那个进程，杀了它，控制面和它起的进程都还在，显存也不放。`stop` 按进程参数精确地找：控制面的 `--state-dir <run>/control`，节点代理和进程宿主参数里 `<run>/host-a/` 下的路径（快照、spec）；运行目录下面另一个目录里的引擎不算它的。
 - GPU 上的第一步可能很慢；超时都按 `--timeout` 放长了。
 - `$A checkpoint` 生成的 checkpoint 很大（27B 结构的 4 层约 7.6 GiB），用完删掉；快照目录是只读的，删之前先 `chmod -R u+w`。另注：`$A checkpoint --config <目录>` 仅在源目录已有 tokenizer 文件时才会一并拷贝（缺失时不会报错提醒）；若源目录只有 `config.json`，`serve` 时需额外传 `--tokenizer <与词表匹配的 tokenizer 目录>`。
+
+### Ascend 算子与系统调优资料
+
+处理 Ascend 的 profiling、MoE、HCCL、量化、MTP、图回放和 PD 问题时，可先运行 `python doc/evaluations/ascend_knowledge.py --search <术语>`。结果提供固定版本来源、适用范围和对照实验。离线读取原文及回放接入方式见 `doc/ascend-bringup.md`。

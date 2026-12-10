@@ -47,6 +47,9 @@ def generate(round_dir, counters, cannbot, output):
                     "cpu_round_sha256": sha(round_dir / "result.json"), "counters_sha256": sha(counters),
                     "cannbot_template_sha256": sha(template), "strategy_card_sha256": sha(card),
                     "torch_op": "rsinfer_ascend::p71_gate_up", "files": files}
+        if "knowledge" in report:
+            manifest["knowledge_sources"] = [{key: card[key] for key in ("id", "url", "blob")}
+                                             for card in report["knowledge"]]
         (stage / "source_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         stage.rename(output)
 

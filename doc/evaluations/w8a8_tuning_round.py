@@ -12,6 +12,7 @@ import statistics
 import subprocess
 import sys
 
+from ascend_knowledge import INDEX, search
 from w8a8_expert_replay import ENGINE, HERE, UNITS
 
 
@@ -98,6 +99,8 @@ def main():
               "cannbot_script_sha256": digest(router), "median_rank_duration_us": duration,
               "activity_proxy_pct": means, "unmeasured": ["FIXP", "block occupancy", "critical path stalls"],
               "msagent_screen": screening["bound"], "baseline_promoted": False}
+    report["knowledge_index_sha256"] = digest(INDEX)
+    report["knowledge"] = search("profiling")
     if max(means, key=means.get) != "MTE2":
         save(out / "result.json", dict(report, status="no_matching_candidate"))
         return
@@ -106,6 +109,7 @@ def main():
     if screening["bound"].startswith("LATENCY/SYNC"):
         labels.append("no_overlap")
     report["routing_hypotheses"] = labels
+    report["knowledge"] = search(" ".join(["profiling", "gmm", *labels]))
     run([sys.executable, router, "--labels", *labels, "--strict", "--output", strategies])
     card = "ascendc-evolution-strategies#card/P71_matmul_ibshare_l1"
     if card not in json.loads(strategies.read_bytes())["candidate_source_keys"]:

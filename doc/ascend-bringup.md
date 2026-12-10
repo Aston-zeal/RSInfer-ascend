@@ -96,3 +96,16 @@ HTTP 验收会应用等价的算子修改，在候选初始化中注入失败，
 双 rank 验收可附加 `--ep-pair`，NPU 上通过 `--ep-devices` 指定当前分配的两个物理 die ID。它以同一份权重开启 `serve --qwen-expert-parallel` 和 MTP，经 HTTP 再次校验输出。一个调度域向两个 rank 提交相同输入，各 rank 在加载阶段只读取并分配自己的路由专家，算完局部输出后以 FP32 求和，共享专家在每个 rank 独立计算。CPU 使用 Gloo，NPU 使用 HCCL。这条路径用于检查专家切分、合并和 token 一致性；生产分组 TP/DP、异步 all-to-all dispatch 及计算通信重叠仍需单独适配。
 
 NPU 结果中的 `decode_device_us` 使用 stream event 记录每个 MTP 验证步的设备时间。小模型的数值验收使用构造权重，不能代替生产请求的 TTFT、TPOT、吞吐和精度评测。
+
+### Ascend 调优资料检索
+
+`doc/evaluations/ascend_knowledge.json` 保存中文技术摘要、适用范围、RSInfer 实验建议、上游提交和文件对象摘要。来源包括 CANN Ascend C、ops-transformer、HCCL、TorchNPU OpPlugin、msprof-analyze、ModelSlim 和 vLLM-Ascend。查询只使用本地索引。可用下列命令查看全部条目、按任务查询，以及从已有 Git 仓库读取固定版本原文。读取原文需要本地已有对应提交和文件对象。
+
+```sh
+python doc/evaluations/ascend_knowledge.py --list
+python doc/evaluations/ascend_knowledge.py --search 专家矩阵乘 mte2_stall
+python doc/evaluations/ascend_knowledge.py --search HCCL 通信重叠
+python doc/evaluations/ascend_knowledge.py --read grouped-matmul --checkout "$OPS_TRANSFORMER_ROOT"
+```
+
+W8A8 回放把命中条目和索引 SHA256 写入 result.json。P71 生成器会把这轮的来源 ID、固定链接和 blob 写入 source_manifest.json，便于复查候选依据。检索排序按匹配术语数量；算子适用性、性能收益和精度仍由实验判定。更新资料时同步核对提交、文档内容和适用范围，再更新摘要。

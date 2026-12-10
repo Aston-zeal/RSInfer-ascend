@@ -1,0 +1,247 @@
+{
+  "sources": {
+    "asc-devkit": {
+      "url": "https://gitcode.com/cann/asc-devkit",
+      "revision": "c52b6d6202c93cbbd9ebe576faa4c441d1f1d09a"
+    },
+    "ops-transformer": {
+      "url": "https://gitcode.com/cann/ops-transformer",
+      "revision": "0ffa9f23be2b3f8e7a302159b2a8265e35f210d2"
+    },
+    "hccl": {
+      "url": "https://gitcode.com/cann/hccl",
+      "revision": "1ac6a08fcf0ce7ddb354d7c28ae03b665f367faf"
+    },
+    "msprof-analyze": {
+      "url": "https://github.com/Ascend/msprof-analyze",
+      "revision": "6607a546c64534ae2a8061dd5fa3dd5d9abff7f1"
+    },
+    "msmodelslim": {
+      "url": "https://github.com/Ascend/msmodelslim",
+      "revision": "f127d5f79238299a553c6a91e099b80401821528"
+    },
+    "vllm-ascend": {
+      "url": "https://github.com/vllm-project/vllm-ascend",
+      "revision": "53096c08bdaa0554b5560dc570d35716f562d44e"
+    },
+    "op-plugin": {
+      "url": "https://github.com/Ascend/op-plugin",
+      "revision": "95bc89dc97c13483265ad1c8ade3d7a30e36d466"
+    }
+  },
+  "cards": [
+    {
+      "id": "ibshare",
+      "source": "asc-devkit",
+      "path": "examples/01_simd_cpp_api/04_advanced_api/00_matmul/matmul_ibshareB/matmul_ibshareB.asc",
+      "blob": "492a2e134056d62824dcc18809d3f4ef16d0a652",
+      "title": "P71 与共享输入的 Matmul 样例",
+      "terms": [
+        "p71",
+        "ibshare",
+        "mte2",
+        "mte2_stall",
+        "l1",
+        "tiling",
+        "搬运",
+        "共享输入"
+      ],
+      "summary": "样例演示共享 B；迁移到 gate/up 共享 A 时要重新核对输入驻留、权重切片和输出步长。",
+      "experiment": "用实际 M/K/N、数据布局、CANN 版本编译；先逐项比对 INT32 累加，再复测搬运时间。",
+      "scope": "样例的共享方向与本项目候选不同，A3 上的效果待测。"
+    },
+    {
+      "id": "grouped-matmul",
+      "source": "ops-transformer",
+      "path": "gmm/grouped_matmul/docs/aclnnGroupedMatmulV5.md",
+      "blob": "5065268baaae38ddb69472a5f756b868480e8137",
+      "title": "分组矩阵乘的路由与量化布局",
+      "terms": [
+        "gemm",
+        "gmm",
+        "groupedmatmul",
+        "w8a8",
+        "expert",
+        "专家矩阵乘",
+        "分组矩阵乘",
+        "mte2_stall"
+      ],
+      "summary": "GroupedMatmulV5 的分组表示随 groupListType 变化；传入前要区分前缀和、各组大小与索引大小对。",
+      "experiment": "冻结每个专家的 token 数、groupType、groupListType、scale 形状和权重布局；与独立专家输出比较。",
+      "scope": "支持组合按接口版本、产品和量化场景核查。"
+    },
+    {
+      "id": "dispatch",
+      "source": "ops-transformer",
+      "path": "mc2/moe_distribute_dispatch_v2/docs/aclnnMoeDistributeDispatchV2.md",
+      "blob": "8f1c4dfaab4a5cc4c0106d2b2d3ab2959f2cb370",
+      "title": "MoE dispatch 的专家分发契约",
+      "terms": [
+        "moe",
+        "dispatch",
+        "ep",
+        "dispatch/combine",
+        "alltoallv",
+        "专家分发",
+        "通信重叠",
+        "no_overlap"
+      ],
+      "summary": "从接口契约检查 EP/TP 通信域、expertIds 和每个专家的接收量；保存 dispatch 输出供配对 combine 使用。",
+      "experiment": "用均衡和偏斜路由比较每 rank 接收计数、实际通信字节及计算开始时间。",
+      "scope": "文档列出 Atlas A3；仍需核对当前安装包的 V2 接口和模式。"
+    },
+    {
+      "id": "combine",
+      "source": "ops-transformer",
+      "path": "mc2/moe_distribute_combine_v2/docs/aclnnMoeDistributeCombineV2.md",
+      "blob": "07d2408f89656a450a612bcdbc8dc477fa76c8e5",
+      "title": "MoE combine 的配对与回排",
+      "terms": [
+        "moe",
+        "combine",
+        "dispatch/combine",
+        "ep",
+        "回排",
+        "汇聚",
+        "通信重叠",
+        "no_overlap"
+      ],
+      "summary": "CombineV2 与分发端的排序、计数、通信域和专家权重相互依赖。",
+      "experiment": "保持 dispatch 与 combine 配对；检查重复路由、空专家及原始 token 顺序的加权输出。",
+      "scope": "同一批次、拓扑与量化模式下对照。"
+    },
+    {
+      "id": "alltoallv",
+      "source": "hccl",
+      "path": "docs/en/api_ref/comm_op_interface/HcclAlltoAllV.md",
+      "blob": "f76614fcdef3c6e918897f7374928cc5f1f131c8",
+      "title": "HCCL 不等长 all-to-all",
+      "terms": [
+        "hccl",
+        "alltoall",
+        "alltoallv",
+        "通信重叠",
+        "通信",
+        "collective",
+        "no_overlap"
+      ],
+      "summary": "AlltoAllV 允许各 peer 使用不同计数和位移；发送与对端接收必须匹配。",
+      "experiment": "记录 counts、displacements、数据类型、rank 顺序及 stream 时间线；对照传输结果和未被计算覆盖的通信时间。",
+      "scope": "接口文档列出 A3；链路性能取决于实机拓扑。"
+    },
+    {
+      "id": "cluster-profile",
+      "source": "msprof-analyze",
+      "path": "docs/en/user_guide/cluster_analyse_instruct.md",
+      "blob": "41682cbb59b89c280fd3d27921604c3515aa9292",
+      "title": "多 rank 通信与慢 rank 的 profiling",
+      "terms": [
+        "msprof",
+        "profiling",
+        "hccl",
+        "overlap",
+        "no_overlap",
+        "通信重叠",
+        "慢卡",
+        "慢rank"
+      ],
+      "summary": "cluster 分析能按通信域比较计算、通信、空闲和链路矩阵。仅有 rank 汇总时无法重建逐事件重叠。",
+      "experiment": "保留 rank 到设备映射及原始 profiler 层级；核对采集级别能否产出通信细节，再比较慢 rank。",
+      "scope": "所需产物取决于 profiler 级别、版本与导出格式。"
+    },
+    {
+      "id": "dynamic-quant",
+      "source": "msmodelslim",
+      "path": "docs/en/knowledge_base/quantization_mode/linear_layer_quantization/term_w8a8_dynamic.md",
+      "blob": "36b61e6baa7754d3026f26aa8d1c5b9112d8a275",
+      "title": "ModelSlim 动态 W8A8 的量化粒度",
+      "terms": [
+        "quantization",
+        "w8a8",
+        "动态量化",
+        "权重精度",
+        "scale",
+        "per-token",
+        "量化"
+      ],
+      "summary": "W8A8 动态方案在推理时按 token 计算激活量化参数，权重可有逐通道或分组方案。",
+      "experiment": "用真实 metadata 核对 scale 粒度、量化轴和布局；记录逐层误差，再做端到端精度验收。",
+      "scope": "这里只描述动态 INT8，不能据此推断任意 checkpoint 的布局。"
+    },
+    {
+      "id": "mtp",
+      "source": "vllm-ascend",
+      "path": "docs/source/user_guide/feature_guide/speculative_decoding.md",
+      "blob": "ec5ce6b489d06c8298beb92912ac2b59951725ca",
+      "title": "MTP 草稿和目标验证",
+      "terms": [
+        "mtp",
+        "speculative",
+        "decoding",
+        "接受率",
+        "多token",
+        "投机解码",
+        "草稿"
+      ],
+      "summary": "草稿由目标模型验证；多预测 token 同时引入验证成本。",
+      "experiment": "固定输入和负载，记录验证宽度、每轮提交 token、设备时间、TPOT 和精度。",
+      "scope": "vLLM 的方法名与模型支持随版本变化。"
+    },
+    {
+      "id": "pd",
+      "source": "vllm-ascend",
+      "path": "docs/source/tutorials/features/pd_disaggregation_mooncake_single_node.md",
+      "blob": "41ed07a941172c185638f6d7000ff57999420bab",
+      "title": "单机 PD 分离与 KV 交接",
+      "terms": [
+        "pd",
+        "1p1d",
+        "kv",
+        "transfer",
+        "mooncake",
+        "pd分离",
+        "分离部署",
+        "ttft"
+      ],
+      "summary": "单机 1P1D 示例将 prefill 与 decode 分配到独立设备，经 connector 传递 KV。",
+      "experiment": "检查 P/D 权重与 KV 布局、设备分配及传输时序；同时记录 TTFT、TPOT 和每物理卡 QPS。",
+      "scope": "原示例为 A2 的 Qwen2.5-VL；部署配比不能直接套用到 A3。"
+    },
+    {
+      "id": "aclgraph",
+      "source": "vllm-ascend",
+      "path": "docs/source/developer_guide/Design_Documents/ACL_Graph.md",
+      "blob": "1f4e382e666b6c5dbc3271bd28160fa83ff2911e",
+      "title": "ACL Graph 捕获和注意力参数更新",
+      "terms": [
+        "aclgraph",
+        "graph",
+        "acl_graph",
+        "图模式",
+        "图捕获",
+        "图回放",
+        "host"
+      ],
+      "summary": "图模式按形状分桶并处理 attention 参数更新，目标是减少主机下发开销。",
+      "experiment": "在同一 shape 和权重上对照 eager，记录实际命中桶、回退原因、显存和输出。",
+      "scope": "该来源描述 vLLM-Ascend 的设计；RSInfer 仍需独立移植与验收。"
+    },
+    {
+      "id": "quant-matmul",
+      "source": "op-plugin",
+      "path": "docs/zh/custom_APIs/torch_npu/torch_npu-npu_quant_matmul.md",
+      "blob": "8cbedaf826b1d013f139bac09a6eb94942d09003",
+      "title": "TorchNPU 量化矩阵乘接口",
+      "terms": [
+        "torch_npu",
+        "npu_quant_matmul",
+        "quant_matmul",
+        "w8a8",
+        "量化矩阵乘"
+      ],
+      "summary": "接口按产品和量化模式约束输入布局、scale、pertoken_scale 和输出类型。",
+      "experiment": "先对齐 CPU 整数累加；分别核对左右矩阵转置、通道轴、输出 dtype 与 scale 的广播。",
+      "scope": "读取与目标 torch_npu 版本对应的实现；该条目的固定版本用于检查接口差异。"
+    }
+  ]
+}
