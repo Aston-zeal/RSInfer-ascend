@@ -148,9 +148,7 @@ def profile_matches_local_host(profile: TargetProfile) -> bool:
             import torch
 
             if profile.device.lower() == "npu":
-                import torch_npu  # noqa: F401 - registers torch.npu
-
-                return torch.npu.is_available()
+                return importlib.import_module("torch_npu").npu.is_available()
             if torch.cuda.is_available():
                 local_device = "cuda"
         except Exception:  # noqa: BLE001
@@ -222,12 +220,10 @@ def probe_environment(
 
     if device in (None, "npu") and detected_device == "cpu" and arch is None:
         try:
-            import torch
-            import torch_npu  # noqa: F401 - registers torch.npu
-
-            if torch.npu.is_available():
+            npu = importlib.import_module("torch_npu").npu
+            if npu.is_available():
                 detected_device = "npu"
-                detected_arch = torch.npu.get_device_name(0).lower()
+                detected_arch = npu.get_device_name(0).lower()
         except (ImportError, AttributeError, RuntimeError, OSError):
             pass
 

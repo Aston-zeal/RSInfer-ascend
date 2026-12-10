@@ -111,6 +111,8 @@ def join(size: int, rank: int, rendezvous: str, device_backend: str, timeout_s: 
     if device_backend in ("nccl", "hccl"):
         device = "npu" if device_backend == "hccl" else "cuda"
         device_group = dist.new_group(list(range(size)), backend=device_backend)
+        if device_group is None or isinstance(device_group, int):
+            raise RuntimeError(f"rank {rank} did not join the {device_backend} device group")
         try:
             dist.all_reduce(torch.zeros(1, device=device), group=device_group)
         except BaseException:

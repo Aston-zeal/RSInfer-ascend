@@ -1,5 +1,6 @@
 """Check the compiled device projection against integer CPU results before profiling."""
 import argparse
+from importlib import import_module
 from pathlib import Path
 import torch
 
@@ -8,7 +9,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("library", type=Path)
     args = parser.parse_args()
-    import torch_npu
+    torch_npu = import_module("torch_npu")
     torch.ops.load_library(str(args.library.resolve(strict=True)))
     gen = torch.Generator().manual_seed(71)
     rows, gate, up = [torch.randint(-128, 128, (n, 2560), dtype=torch.int8, generator=gen)

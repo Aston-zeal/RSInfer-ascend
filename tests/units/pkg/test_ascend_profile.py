@@ -12,7 +12,7 @@ def test_ascend_host_probe_uses_registered_npu(monkeypatch):
 
     backend = SimpleNamespace(is_available=lambda: True, get_device_name=lambda index: "Ascend910_9391")
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(npu=backend, cuda=SimpleNamespace(is_available=lambda: False)))
-    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=backend))
     target = probe_environment(detect_runtimes=False)
     assert (target.device, target.arch) == ("npu", "ascend910_9391")
     assert profile_matches_local_host(target)

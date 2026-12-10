@@ -1,6 +1,7 @@
 """Routed W8A8 experts for CPU-resident activations and weights."""
 
 from functools import partial
+from importlib import import_module
 from pathlib import Path
 
 import torch
@@ -13,7 +14,7 @@ def integer_matmul(rows, weights):
 
 
 def npu_matmul(lhs, weights):
-    import torch_npu
+    torch_npu = import_module("torch_npu")
 
     rhs = weights.T.contiguous().to(lhs.device)
     scale = torch.ones(rhs.shape[1], dtype=torch.float32, device=lhs.device)
@@ -109,7 +110,7 @@ def cpu_p71_experts(*args):
 
 
 def p71_pair(rows, gate, up):
-    import torch_npu
+    torch_npu = import_module("torch_npu")
 
     def nd(t):
         return torch_npu.npu_format_cast(t.contiguous(), 2)
@@ -130,7 +131,7 @@ class Unit:
         name = "moe.w8a8_experts@1"
         reference = "reference.w8a8_experts"
         register = partial(ctx.register, "kernels.catalog@1")
-        register(Definition(name, routed_experts.__doc__, reference, Tolerance(1e-6, 1e-6)))
+        register(Definition(name, routed_experts.__doc__ or "Routed W8A8 experts", reference, Tolerance(1e-6, 1e-6)))
         register(Implementation(Solution(reference, name, __name__ + ":routed_experts"), routed_experts))
         if config["w8a8.cpu_p71_replay"]:
             register(Implementation(Solution("cpu.p71_tiles", name, __name__ + ":cpu_p71_experts",

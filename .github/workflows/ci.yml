@@ -27,6 +27,8 @@ jobs:
       - run: uv run pyright
       - id: scope
         name: does the change touch the framework?
+        # Always run the complete suite on the Ascend default branch.
+        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
         # If this fails, it shows as failed and every test runs: an unknown scope never skips tests.
         continue-on-error: true
         run: |
