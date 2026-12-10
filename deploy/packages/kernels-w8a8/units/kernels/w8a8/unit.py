@@ -60,13 +60,7 @@ def grouped_routes(ids, active, experts):
             offset = end
 
 
-@torch.inference_mode()
-def routed_experts(tokens, scales, expert_ids, probabilities, active, weights, *, matmul=integer_matmul, paired=None, group_routes=False):
-    """Return FP32 combined rows and assignment counts. A route ID of -1 pads a top-k slot.
-
-    Weights are batched [experts, out, in] int8; each *_scales is [experts, out].
-    Router tensors [tokens, top_k] may include repeated IDs; every live slot contributes.
-    """
+def validate_experts(tokens, scales, expert_ids, probabilities, active, weights):
     if tokens.ndim != 2 or scales.shape != tokens.shape[:1] or active.shape != scales.shape:
         raise ValueError("tokens, token scales and active mask must agree on rows")
     if tokens.dtype != torch.int8 or active.dtype != torch.bool:
@@ -86,6 +80,17 @@ def routed_experts(tokens, scales, expert_ids, probabilities, active, weights, *
             raise ValueError(f"{name} must be int8 with shape {shape}")
         if channels.shape != shape[:2] or channels.dtype != torch.float32:
             raise ValueError(f"{name}_scales must have one FP32 scale per expert output channel")
+    return experts
+
+
+@torch.inference_mode()
+def routed_experts(tokens, scales, expert_ids, probabilities, active, weights, *, matmul=integer_matmul, paired=None, group_routes=False):
+    """Return FP32 combined rows and assignment counts. A route ID of -1 pads a top-k slot.
+
+    Weights are batched [experts, out, in] int8; each *_scales is [experts, out].
+    Router tensors [tokens, top_k] may include repeated IDs; every live slot contributes.
+    """
+    experts = validate_experts(tokens, scales, expert_ids, probabilities, active, weights)
     output = torch.zeros(tokens.shape, dtype=torch.float32, device=tokens.device)
     counts = [0] * experts
     routes = grouped_routes(expert_ids, active, experts) if group_routes else per_expert_routes(expert_ids, active, experts)
@@ -165,6 +170,49 @@ def packed_experts(tokens, scales, expert_ids, probabilities, active, weights, *
                           matmul=npu_matmul, paired=pair, group_routes=group_routes)
 
 
+@torch.inference_mode()
+def gmm_experts(tokens, scales, expert_ids, probabilities, active, weights):
+    experts = validate_experts(tokens, scales, expert_ids, probabilities, active, weights)
+    bank = weights["gate_up"]
+    if bank.shape != (experts, 2 * weights["gate"].size(1), tokens.size(1)) or bank.dtype != torch.int8:
+        raise ValueError("expected packed gate/up weights")
+    ids = torch.where(active[:, None], expert_ids, -1)
+    if ((ids < -1) | (ids >= experts)).any():
+        raise ValueError("active route contains an unknown expert")
+    rows, slots = (ids >= 0).nonzero(as_tuple=True)
+    output = torch.zeros_like(tokens, dtype=torch.float32)
+    if not rows.numel():
+        return output, [0] * experts
+    assigned = ids[rows, slots]
+    order = assigned.argsort(stable=True)
+    rows, slots, assigned = rows[order], slots[order], assigned[order]
+    counts = torch.bincount(assigned, minlength=experts)
+    ends = counts.cumsum(0)
+    torch_npu = import_module("torch_npu")
+
+    def project(x, matrices):
+        return torch_npu.npu_grouped_matmul(
+            [x], [matrices.transpose(1, 2)], group_list=ends,
+            split_item=3, group_type=0, output_dtype=torch.int32)[0]
+
+    gate, up = project(tokens[rows], bank).float().chunk(2, dim=1)
+    step = scales[rows, None]
+    hidden = (torch.nn.functional.silu(gate * step * weights["gate_scales"][assigned])
+              * (up * step * weights["up_scales"][assigned]))
+    scale = hidden.abs().amax(dim=1, keepdim=True) / 127
+    scale = torch.where(scale == 0, 1.0, scale)
+    quantized = (hidden / scale).round().clamp(-127, 127).to(torch.int8)
+    down = project(quantized, weights["down"]).float() * scale * weights["down_scales"][assigned]
+    parts = down.new_zeros((*ids.shape, tokens.size(1)))
+    parts[rows, slots] = down * probabilities[rows, slots, None]
+    # Add in the same expert order as the reference without concurrent writes to a row.
+    by_expert = ids.argsort(dim=1, stable=True)
+    batch = torch.arange(len(output), device=output.device)
+    for slot in range(ids.size(1)):
+        output += parts[batch, by_expert[:, slot]]
+    return output, counts.cpu().tolist()
+
+
 def grouped_experts(*args):
     return packed_experts(*args, group_routes=True)
 
@@ -190,17 +238,20 @@ class Unit:
         register(Definition(shared, "Single sigmoid-gated W8A8 shared expert", ref_shared, Tolerance(1e-6, 1e-6)))
         register(Implementation(Solution(ref_shared, shared, __name__ + ":routed_experts"), routed_experts))
         mode = config["w8a8.p71_mode"]
-        if mode not in ("auto", "baseline", "p71", "skip_routed", "packed", "grouped"):
+        if mode not in ("auto", "baseline", "p71", "skip_routed", "packed", "grouped", "gmm"):
             raise ValueError(f"unknown w8a8.p71_mode: {mode}")
         npu = any("npu" in dev.capabilities for dev in ctx.platform.devices())
         cpu_candidate = config["w8a8.cpu_p71_replay"]
         path = config["w8a8.p71_library"]
         if mode == "p71" and not (path if npu else cpu_candidate):
             raise ValueError("p71 mode requires a P71 library on NPU or cpu_p71_replay on CPU")
-        if mode in ("packed", "grouped"):
+        if mode in ("packed", "grouped", "gmm"):
             if not npu:
                 raise ValueError("packed mode requires an NPU and packed Qwen expert weights")
-            if mode == "grouped":
+            if mode == "gmm":
+                register(Implementation(Solution("ascend.grouped_matmul", name, __name__ + ":gmm_experts",
+                                                 requires=["npu"]), gmm_experts))
+            elif mode == "grouped":
                 register(Implementation(Solution("ascend.grouped_routes", name, __name__ + ":grouped_experts",
                                                  requires=["npu"]), grouped_experts))
             else:

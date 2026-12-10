@@ -89,3 +89,29 @@ def test_grouped_routes_preserve_slots_and_padding(enabled: list[bool]):
     assert records(unit.grouped_routes) == records(unit.per_expert_routes)
     with pytest.raises(ValueError, match="unknown expert"):
         list(unit.grouped_routes(ids, torch.ones_like(active), 4))
+
+
+def test_grouped_matmul_handles_padding_and_duplicate_routes(monkeypatch: pytest.MonkeyPatch):
+    def grouped_mm(xs, ws, *, group_list, **kwargs):
+        offset = 0
+        result = []
+        for weight, end in zip(ws[0], group_list.tolist(), strict=True):
+            result.append(xs[0][offset:end].int() @ weight.int())
+            offset = end
+        return [torch.cat(result)]
+    monkeypatch.setattr(unit, "import_module", lambda _: SimpleNamespace(npu_grouped_matmul=grouped_mm))
+    rng = torch.Generator().manual_seed(71)
+    packed = torch.randint(-10, 10, (3, 8, 8), generator=rng, dtype=torch.int8)
+    gate, up = packed.chunk(2, dim=1)
+    weights = dict(gate_up=packed, gate=gate, up=up, down=gate.transpose(1, 2))
+    for name in ("gate", "up", "down"):
+        weights[name + "_scales"] = torch.ones(weights[name].shape[:2])
+    x = torch.randint(-10, 10, (3, 8), generator=rng, dtype=torch.int8)
+    ids = torch.tensor([[2, -1, 0], [2, 2, 0], [99, -2, 1]])
+    prob = torch.full_like(ids, .25, dtype=torch.float32)
+    for mask in ([True, True, False], [False, False, False]):
+        args = (x, torch.ones(3), ids, prob, torch.tensor(mask), weights)
+        actual, counts = unit.gmm_experts(*args)
+        expected, ref_counts = unit.routed_experts(*args)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        assert counts == ref_counts

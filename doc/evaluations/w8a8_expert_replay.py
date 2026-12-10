@@ -200,9 +200,11 @@ def replay(case, backend, units_root=UNITS, expected_solution=None, p71_library=
                     *([("packed.enabled", "packed", "ascend.packed_gate_up"),
                        ("packed.enabled", "after_packed", baseline),
                        ("grouped.enabled", "grouped", "ascend.grouped_routes"),
-                       ("grouped.enabled", "after_grouped", baseline)] if packed_trial else [])):
+                       ("grouped.enabled", "after_grouped", baseline),
+                       ("gmm.enabled", "gmm", "ascend.grouped_matmul"),
+                       ("gmm.enabled", "after_gmm", baseline)] if packed_trial else [])):
                 marker = flags / filename
-                if arm in ("candidate", "skip", "packed", "grouped"):
+                if arm in ("candidate", "skip", "packed", "grouped", "gmm"):
                     marker.touch()
                 else:
                     marker.unlink()
