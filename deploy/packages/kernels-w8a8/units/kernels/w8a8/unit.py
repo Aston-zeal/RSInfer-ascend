@@ -354,6 +354,16 @@ def batched_attention_decode(query, output, k_cache, v_cache, req_to_token, req_
     return output
 
 
+def ascend_gemma_rms_norm(x, weight, eps, residual=None, *, op, catalog):
+    """Preserve the BF16 residual sum and apply Gemma's FP32 scale."""
+    if x.dtype != torch.bfloat16 or x.shape[-1] not in (64, 256, 2560):
+        return catalog.resolve("reference.norm.gemma_rms@1")(x, weight, eps, residual)
+    value = x if residual is None else x + residual
+    normalized, _ = op(value.float(), 1 + weight.float(), epsilon=eps)
+    output = normalized.to(x.dtype)
+    return output if residual is None else (output, value)
+
+
 class Unit:
     def __init__(self, ctx, config):
         name = "moe.w8a8_experts@1"
@@ -373,6 +383,11 @@ class Unit:
             register(Implementation(Solution("ascend.batched_sdpa", "attn.decode@1",
                                              __name__ + ":batched_attention_decode", requires=["npu"]),
                                     partial(batched_attention_decode, catalog=ctx.use("kernels.catalog@1"))))
+        if npu and config.get("norm.ascend_gemma_rms"):
+            op = import_module("torch_npu").npu_rms_norm
+            register(Implementation(Solution("ascend.gemma_rms", "norm.gemma_rms@1", __name__ + ":ascend_gemma_rms_norm",
+                                             requires=["npu"]),
+                                    partial(ascend_gemma_rms_norm, catalog=ctx.use("kernels.catalog@1"), op=op)))
         cloud = config.get("gdn.cloud_v2")
         aligned = config.get("gdn.aligned_decode")
         if cloud and aligned:

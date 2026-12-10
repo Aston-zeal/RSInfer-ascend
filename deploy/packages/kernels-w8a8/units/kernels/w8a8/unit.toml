@@ -19,3 +19,4 @@ services = ["kernels.catalog@1"]
 "gdn.cloud_v2" = { type = "bool", default = false, binding = "startup", doc = "Enable cloud_ops_turbo v2 for supported single-token BF16 GDN decode on Ascend." }
 "gdn.aligned_decode" = { type = "bool", default = false, binding = "startup", doc = "Use the BF16 single-token Ascend recurrence with reference rounding for validated Qwen layouts." }
 "attn.batched_sdpa" = { type = "bool", default = false, binding = "startup", doc = "Batch BF16 Qwen 6-query/1-KV-head decode rows into one SDPA on Ascend." }
+"norm.ascend_gemma_rms" = { type = "bool", default = false, binding = "startup", doc = "Use native FP32 RMSNorm for supported BF16 Gemma activations on Ascend." }

@@ -159,3 +159,24 @@ def test_batched_attention_uses_only_the_live_slots_of_each_row():
         expected = torch.nn.functional.scaled_dot_product_attention(
             q[i, :, None], k[slots].transpose(0, 1), v[slots].transpose(0, 1), enable_gqa=True)
         assert torch.allclose(output[i], expected.squeeze(1), atol=.016, rtol=.01)
+
+
+@pytest.mark.parametrize("use_residual", [False, True])
+def test_gemma_rms_native_contract(use_residual):
+    x = torch.linspace(-3, 3, 64).bfloat16()
+    weight = torch.linspace(-.25, .25, 64).bfloat16()
+    residual = x.flip([0]) * .3 if use_residual else None
+    summed = x + residual if use_residual else x
+    eps = 1e-6
+
+    def native(value, gamma, *, epsilon):
+        assert value.dtype == gamma.dtype == torch.float32
+        assert torch.equal(value, summed.float()) and torch.equal(gamma, 1 + weight.float())
+        return value * torch.rsqrt(value.square().mean(-1, keepdim=True) + epsilon) * gamma, None
+
+    result = unit.ascend_gemma_rms_norm(x, weight, eps, residual, op=native, catalog=None)
+    if use_residual:
+        result, returned_residual = result
+        assert torch.equal(returned_residual, summed)
+    expected, _ = native(summed.float(), 1 + weight.float(), epsilon=eps)
+    assert torch.equal(result, expected.bfloat16())
