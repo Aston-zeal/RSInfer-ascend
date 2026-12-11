@@ -317,6 +317,19 @@ def run(args):
             "gdn_combine": (False, True, True, False, True),
             "entry_gdn_combine": (True, True, True, False, True),
         }
+    if args.capture_only:
+        output, _, _ = sequence(False, False, False, False, True)
+        if not torch.isfinite(output).all():
+            raise ValueError("nonfinite checkpoint residual")
+        torch.save(
+            {"layer": args.layer, "tokens": args.tokens, "output": output.cpu()},
+            args.save_output,
+        )
+        return {
+            "layer": args.layer,
+            "captured_tokens": len(seq),
+            "cached_ple_rows": has_ple,
+        }
     base = sequence(False, False, False, False, False)
     if not all(torch.isfinite(t).all() for t in base):
         raise ValueError("nonfinite layer reference")
@@ -383,7 +396,16 @@ if __name__ == "__main__":
         help="compare grouped-expert combinations against the exact reference",
     )
     p.add_argument("--tokens", type=int, nargs="+", required=True)
+    p.add_argument(
+        "--capture-only",
+        action="store_true",
+        help="save one reference-arithmetic pass with grouped experts",
+    )
     args = p.parse_args()
+    if args.capture_only and (
+        not args.save_output or not args.moe or args.search or args.projections
+    ):
+        p.error("--capture-only requires --moe and --save-output without a search")
     if args.layer < 0 or (args.layer > 0 and args.inputs is None):
         p.error("a later layer needs its predecessor's residual")
     if args.search and (not args.moe or args.projections):
