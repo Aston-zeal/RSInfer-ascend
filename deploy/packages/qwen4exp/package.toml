@@ -9,7 +9,8 @@ python = ">=3.12"
 devices = ["cpu", "npu"]
 
 [requires]
-packages = ["kernels-hc"]
+packages = ["kernels-hc", "kernels-reference"]
+capabilities = ["op.pack.base@1"]
 
 [provides]
 services = ["model.qwen4exp.boundaries@1"]

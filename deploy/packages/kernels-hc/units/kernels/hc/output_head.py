@@ -1,6 +1,5 @@
 """Qwen4Exp final HC mixer over a materialized post-MLP residual."""
 
-import torch
 import torch.nn.functional as F
 
 

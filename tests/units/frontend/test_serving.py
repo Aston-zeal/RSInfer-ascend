@@ -361,3 +361,13 @@ def test_incremental_decoder_preserves_unicode_and_partial_stop_at_finish() -> N
     assert decoder.push(list(b"aE")).text == "a"
     assert decoder.push(list(b"NDignored")).stopped
     assert decoder.push(list(b"late")).text == ""
+
+def test_image_chat_is_rejected_before_text_only_scheduler(serving: tuple[str, ScriptScheduler]) -> None:
+    url, scheduler = serving
+    parts = [{"type":"text","text":"image"}, {"type":"image_url","image_url":{"url":"http://example.invalid/image"}}]
+    with httpx.Client(base_url=url,timeout=10) as client:
+        r=client.post("/v1/chat/completions",json={"model":"toy","messages":[{"role":"user","content":parts}]})
+        assert r.status_code==501
+        assert scheduler.new.empty()
+        r=client.post("/v1/chat/completions",json={"model":"toy","messages":[{"role":"user","content":parts[:1]}]})
+        assert r.status_code==200

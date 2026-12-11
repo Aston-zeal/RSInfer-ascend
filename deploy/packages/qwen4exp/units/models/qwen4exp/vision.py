@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from importlib import import_module
 
 import torch
 from safetensors import safe_open
@@ -26,7 +27,10 @@ class VisionTower(torch.nn.Module):
 
 def load_vision_tower(checkpoint, device):
     from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLVisionConfig
-    from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLVisionModel
+
+    model_cls = import_module(
+        "transformers.models.qwen3_vl.modeling_qwen3_vl"
+    ).Qwen3VLVisionModel
 
     root = Path(checkpoint).resolve()
     hf = json.loads((root / "config.json").read_bytes())
@@ -37,7 +41,7 @@ def load_vision_tower(checkpoint, device):
         raise ValueError("this input path supports merged vision features only")
     cfg = Qwen3VLVisionConfig(**vision)
     cfg._attn_implementation = "sdpa"
-    encoder = Qwen3VLVisionModel(cfg).to(dtype=torch.bfloat16)
+    encoder = model_cls(cfg).to(dtype=torch.bfloat16)
     (index,) = root.glob("*.safetensors.index.json")
     prefix = "model.visual."
     grouped = {}

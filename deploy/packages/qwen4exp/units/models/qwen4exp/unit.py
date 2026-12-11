@@ -4,8 +4,28 @@ from .inputs import PrefillLayout
 
 
 class Boundaries:
-    def __init__(self, output_logits):
+    def __init__(self, output_logits, catalog):
+        self.catalog = catalog
         self._output_logits = output_logits
+
+    def linear_decode_block(self, text, read_weight, experts):
+        from .baseline_layers import LinearDecodeBlock
+
+        return LinearDecodeBlock(self.catalog, text, read_weight, experts)
+
+    def prepare_chat(self, hf, messages, processor, resolve_image, **template_options):
+        from .chat_inputs import prepare_chat
+
+        return prepare_chat(hf, messages, processor, resolve_image, **template_options)
+
+    def prompt_positions(self, hf, token_ids, grid, starts):
+        from .positions import prompt_positions
+
+        layout = PrefillLayout.from_config(hf)
+        spans = zip(starts, grid.tolist() if grid is not None else [], strict=True)
+        return prompt_positions(
+            token_ids.numel(), spans, layout.merge, token_ids.device
+        )
 
     def load_vision_tower(self, checkpoint, device):
         from .vision import load_vision_tower
@@ -34,5 +54,6 @@ class Boundaries:
 class Unit:
     def __init__(self, ctx, hf):
         ctx.provide(
-            "model.qwen4exp.boundaries@1", Boundaries(ctx.use("hc.output_logits@1"))
+            "model.qwen4exp.boundaries@1",
+            Boundaries(ctx.use("hc.output_logits@1"), ctx.use("kernels.catalog@1")),
         )

@@ -18,6 +18,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0  # the base of a pull request, to see what it changed
+      - uses: actions/checkout@v4
+        with:
+          repository: open-agent-infra/rsinfer-packages
+          ref: 1abf82b1577acef24f4c74dcda6f4d9b8e81a42e
+          path: upstream-packages
+          sparse-checkout: packages/kernels/reference
       - uses: astral-sh/setup-uv@v6
         with:
           # These runners persist: uv's cache stays on their disk, nothing goes to GitHub's cache.

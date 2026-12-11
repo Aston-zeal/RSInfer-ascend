@@ -41,9 +41,24 @@ HINT = ("A change applies to an empty engine. Run the same apply with --wait-emp
         "an error and apply.")
 
 
+class ChatText(BaseModel):
+    type: Literal["text"]
+    text: str
+
+
+class ImageURL(BaseModel):
+    url: str = Field(min_length=1)
+    detail: Literal["auto", "low", "high"] = "auto"
+
+
+class ChatImage(BaseModel):
+    type: Literal["image_url"]
+    image_url: ImageURL
+
+
 class ChatMessage(BaseModel):
     role: Literal["system", "user", "assistant"]
-    content: str
+    content: str | list[ChatText | ChatImage]
 
 
 class OpenAICompletionRequest(BaseModel):
@@ -252,8 +267,18 @@ class FrontendManager:
         if chat:
             if not request.messages:
                 raise HTTPException(400, "messages must not be empty")
-            prompt = await asyncio.to_thread(self.tokenizer.chat,
-                                            [Message(m.role, m.content) for m in request.messages])
+            messages: list[Message] = []
+            for message in request.messages:
+                content = message.content
+                if isinstance(content, list):
+                    texts: list[str] = []
+                    for part in content:
+                        if isinstance(part, ChatImage):
+                            raise HTTPException(501, "this scheduler cannot forward vision inputs to the worker")
+                        texts.append(part.text)
+                    content = "".join(texts)
+                messages.append(Message(message.role, content))
+            prompt = await asyncio.to_thread(self.tokenizer.chat, messages)
         else:
             if request.prompt is None:
                 raise HTTPException(400, "prompt is required")
