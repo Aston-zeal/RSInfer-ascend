@@ -8,6 +8,8 @@ import sys
 
 import torch
 
+from ascend_layer_diagnosis import diagnosis
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -135,9 +137,17 @@ def main():
         )
         print(json.dumps(decision), flush=True)
         if len(previous["tokens"]) >= 700 and ranked:
-            for candidate in ranked:
+            pending = list(ranked)
+            while pending:
+                candidate = pending.pop(0)
                 report = args.output / f"tail-{layer}-{candidate}.json"
                 result = verify(layer, candidate, report, source, previous["tokens"])
+                route = diagnosis(candidate, result, pending)
+                (args.output / f"knowledge-{layer}-{candidate}.json").write_text(
+                    json.dumps(route, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf8",
+                )
+                pending = route["next_candidates"]
                 if result["decision"] == "retain_for_service_trial":
                     break
                 if result["decision"] != "retain_reference":

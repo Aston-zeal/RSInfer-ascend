@@ -27,6 +27,10 @@
     "op-plugin": {
       "url": "https://github.com/Ascend/op-plugin",
       "revision": "95bc89dc97c13483265ad1c8ade3d7a30e36d466"
+    },
+    "rsinfer-ascend": {
+      "url": "https://github.com/Aston-zeal/RSInfer-ascend",
+      "revision": "f9fdeeefca9354a3eca965bfeb51beda52bd8700"
     }
   },
   "cards": [
@@ -242,6 +246,40 @@
       "summary": "接口按产品和量化模式约束输入布局、scale、pertoken_scale 和输出类型。",
       "experiment": "先对齐 CPU 整数累加；分别核对左右矩阵转置、通道轴、输出 dtype 与 scale 的广播。",
       "scope": "读取与目标 torch_npu 版本对应的实现；该条目的固定版本用于检查接口差异。"
+    },
+    {
+      "id": "native-gdn",
+      "source": "rsinfer-ascend",
+      "path": "deploy/packages/kernels-w8a8/units/kernels/w8a8/unit.py",
+      "blob": "91cc361edbd6fb080cbb6264380bb5a4ca1b30d1",
+      "title": "Native GDN decode",
+      "terms": [
+        "gdn",
+        "gdn_combine",
+        "entry_gdn_combine"
+      ],
+      "summary": "The candidate changes recurrence computation and state updates.",
+      "experiment": "Measure the recurrence span independently and verify both state tensors.",
+      "scope": "Native single-row decode only; timings require device measurements.",
+      "stage": "recurrence",
+      "isolated_candidate": "gdn"
+    },
+    {
+      "id": "native-hc-combine",
+      "source": "rsinfer-ascend",
+      "path": "deploy/packages/kernels-hc/units/kernels/hc/unit.py",
+      "blob": "31857ba78e7981eef57b92882cee0fbebea13df3",
+      "title": "Native HC residual combine",
+      "terms": [
+        "hc_combine",
+        "gdn_combine",
+        "entry_gdn_combine"
+      ],
+      "summary": "The candidate changes gate and residual injection in the attention path.",
+      "experiment": "Measure the combine span separately and compare materialized residuals.",
+      "scope": "Native single-row decode only; timings require device measurements.",
+      "stage": "residual_combine",
+      "isolated_candidate": "combine"
     }
   ]
 }

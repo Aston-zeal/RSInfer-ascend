@@ -215,6 +215,7 @@ def run(args):
         pack_ba=False,
         pack_qkvz=False,
         tail_times=None,
+        diagnostic=None,
     ):
         def mix(x, bank, fast):
             norm, up, merged = bank
@@ -240,7 +241,18 @@ def run(args):
                     * (1 + w.reshape(hc, h).float())
                 ).to(dtype)
 
+        markers = {}
+        if diagnostic is not None:
+            start = len(seq) - args.tail_tokens
+            for t in range(max(0, start - 8), start):
+                markers[t] = {
+                    stage: tuple(
+                        torch_npu.npu.Event(enable_timing=True) for _ in range(2)
+                    )
+                    for stage in diagnostic
+                }
         for t, x in enumerate(seq):
+            spans = markers.get(t)
             if tail_times is not None and t == len(seq) - args.tail_tokens:
                 torch_npu.npu.synchronize()
                 tail_start = time.perf_counter()
@@ -273,17 +285,25 @@ def run(args):
             history = window[:, :, 1:]
             qkv = F.silu((window.float() * conv.float()).sum(-1)).to(dtype)
             base = (qkv, a, b, log, bias, dim**-0.5, state, slots)
+            if spans and "recurrence" in spans:
+                spans["recurrence"][0].record()
             rec = (
                 aligned_gdn_decode(*base, nk, nv, dim)
                 if gdn_fast
                 else ref(*base, nv, dim)
             )
+            if spans and "recurrence" in spans:
+                spans["recurrence"][1].record()
             norm = rms_norm_gated(
                 rec.reshape(-1, dim), g["norm"], None, z.reshape(-1, dim), eps
             )
             out = F.linear(norm.reshape(1, -1), g["out_proj"])
             combine = combine_fast_op if combine_fast else combine_ref
+            if spans and "residual_combine" in spans:
+                spans["residual_combine"][0].record()
             combined = combine(residual, out, injection, hc)
+            if spans and "residual_combine" in spans:
+                spans["residual_combine"][1].record()
             block, _, next_injection = mix(combined, mixers[1], mix_fast)
             if experts is not None:
                 op = planned_experts if grouped else native_experts
@@ -303,6 +323,12 @@ def run(args):
             tail_times.append(
                 (time.perf_counter() - tail_start) * 1000 / args.tail_tokens
             )
+        if markers:
+            for stage in diagnostic:
+                times = [
+                    v[stage][0].elapsed_time(v[stage][1]) for v in markers.values()
+                ]
+                diagnostic[stage].append(statistics.median(times))
         return torch.cat(outputs), state, history
 
     key = {
@@ -345,11 +371,20 @@ def run(args):
             raise ValueError(
                 "tail verification requires a search candidate and a valid tail length"
             )
+        from ascend_knowledge import search
+
+        query = "hc_combine" if candidate == "combine" else candidate
+        stages = {c["stage"] for c in search(query) if "stage" in c}
         samples = {"reference": [], candidate: []}
+        diagnostics = {arm: {stage: [] for stage in stages} for arm in samples}
         expected = None
         mismatches = []
         for name in ("reference", candidate, candidate, "reference"):
-            got = sequence(*key[name], tail_times=samples[name])
+            got = sequence(
+                *key[name],
+                tail_times=samples[name],
+                diagnostic=diagnostics[name] or None,
+            )
             # Compare all outputs and both recurrent states outside the timed tail.
             host = tuple(t.cpu() for t in got)
             del got
@@ -371,6 +406,8 @@ def run(args):
             tail_ms_per_token=samples,
             mismatches=mismatches,
             paired_gain_ms=gains,
+            diagnostic_spans_ms=diagnostics,
+            diagnostic_prefix_samples=min(8, len(seq) - args.tail_tokens),
             decision="retain_for_service_trial"
             if all(g > 0 for g in gains) and not any(any(m) for m in mismatches)
             else "retain_reference",
