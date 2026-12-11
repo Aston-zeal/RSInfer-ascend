@@ -42,8 +42,8 @@ def replay(args):
     ):
         raise ValueError("incompatible captures")
     total = max(args.lengths)
-    if min(args.lengths) < 2048 or total > len(cap["tokens"]):
-        raise ValueError("requested lengths outside full-budget replay range")
+    if min(args.lengths) < (1 if args.cold else 2048) or total > len(cap["tokens"]):
+        raise ValueError("requested lengths outside replay range")
     shards = json.loads(
         next(args.checkpoint.glob("*.safetensors.index.json")).read_bytes()
     )["weight_map"]
@@ -151,6 +151,56 @@ def replay(args):
     packed_attention = catalog.resolve(selected)
     packed_pages = combined_cache.reshape(pages, 128, 2, kv, dim)
     keys, values = torch.cat(logical_k), torch.cat(logical_v)
+    if args.cold:
+        from kernels.w8a8.qsa import PairedKVSequence
+
+        # Poison uncommitted slots so an accidental read of an unwritten tail is visible.
+        seq = PairedKVSequence(
+            torch.full_like(packed_pages, float("nan")), mapping, packed_attention
+        )
+        checks = []
+        for n in sorted(set(args.lengths)):
+            if seq.length < n - 1:
+                seq.append(
+                    keys[seq.length : n - 1].npu(), values[seq.length : n - 1].npu()
+                )
+            seq.append(keys[n - 1 : n].npu(), values[n - 1 : n].npu())
+            full, tail = divmod(n, 4)
+            if full <= 512:
+                group = torch.arange(full)
+            else:
+                scores = (
+                    (
+                        cap["query"][n - 1].float()
+                        @ cap["compressed_keys"][:full].float().T
+                    )
+                    .clamp_min(0)
+                    .sum(0)
+                )
+                group = scores.topk(512).indices
+            ids = torch.cat(
+                (
+                    (group.sort().values[:, None] * 4 + torch.arange(4)).flatten(),
+                    torch.arange(n - tail, n),
+                )
+            )
+            q = queries[n]
+            expected = F.scaled_dot_product_attention(
+                q.reshape(kv, h // kv, dim),
+                keys[ids].npu().transpose(0, 1),
+                values[ids].npu().transpose(0, 1),
+                scale=dim**-0.5,
+            ).reshape_as(q)
+            diff = compare(seq.attend(q, group.int().npu()), expected)
+            checks.append({"length": n, **diff})
+            if diff["different"]:
+                raise ValueError(f"cold cache differs at {n}: {diff}")
+        return {
+            "layer": layer,
+            "selected": selected,
+            "written_tokens": seq.length,
+            "checks": checks,
+        }
     if args.moe:
         from types import SimpleNamespace
         from models.qwen38 import w8a8
@@ -361,6 +411,11 @@ if __name__ == "__main__":
         "--moe",
         action="store_true",
         help="compare full residuals after the shared and routed experts",
+    )
+    p.add_argument(
+        "--cold",
+        action="store_true",
+        help="incrementally append checkpoint KV and compare with chronological KV rows",
     )
     p.add_argument("--sweep", nargs=2, type=int, metavar=("FIRST", "LAST"))
     p.add_argument("--repeats", type=int, default=16)

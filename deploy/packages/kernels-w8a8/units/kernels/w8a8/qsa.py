@@ -122,3 +122,62 @@ def register_group_attention(register):
             partial(attend_groups, grouped=True),
         )
     )
+
+
+class PairedKVSequence:
+    """One sequence's logical pages in a worker-owned paired KV pool."""
+
+    def __init__(self, pool, page_map, attention):
+        if (
+            pool.ndim != 5
+            or pool.shape[2] != 2
+            or pool.shape[1] % 4
+            or not pool.is_contiguous()
+        ):
+            raise ValueError("expected contiguous four-token-aligned paired KV pages")
+        if (
+            page_map.ndim != 1
+            or page_map.device != pool.device
+            or page_map.dtype not in (torch.int32, torch.int64)
+        ):
+            raise ValueError("expected device-resident logical-to-physical page map")
+        self.pool = pool
+        self.page_map = page_map
+        self.attention = attention
+        self.length = 0
+
+    def append(self, key, value):
+        """Write a contiguous prefix extension, including chunks spanning pages."""
+        size = self.pool.shape[1]
+        stop = self.length + key.shape[0]
+        if (
+            key.ndim != 3
+            or key.shape != value.shape
+            or key.shape[1:] != self.pool.shape[3:]
+            or not key.shape[0]
+        ):
+            raise ValueError("incompatible KV rows")
+        if stop > self.page_map.numel() * size:
+            raise ValueError("sequence exceeds assigned pages")
+        logical = torch.arange(self.length, stop, device=self.pool.device)
+        physical = self.page_map[logical // size].long() * size + logical % size
+        self.pool.flatten(0, 1).index_copy_(
+            0, physical, torch.stack((key, value), dim=1)
+        )
+        self.length = stop
+
+    def attend(self, query, complete_groups):
+        """Selected unique complete group IDs come from the causal indexer for this prefix."""
+        full, tail = divmod(self.length, 4)
+        if (
+            not self.length
+            or complete_groups.ndim != 1
+            or complete_groups.numel() > full
+        ):
+            raise ValueError("incompatible sparse group count for current prefix")
+        groups = complete_groups.sort().values
+        if tail:
+            groups = torch.cat((groups, groups.new_tensor([full])))
+        return self.attention(
+            query, self.pool, self.page_map, groups, 4 * complete_groups.numel() + tail
+        )
