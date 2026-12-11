@@ -9,7 +9,7 @@ python = ">=3.12"
 devices = ["cpu", "npu"]
 
 [provides]
-capabilities = ["hc.mix@1"]
+capabilities = ["hc.mix@1", "hc.combine@1"]
 
 [entry]
 units_root = "units"
