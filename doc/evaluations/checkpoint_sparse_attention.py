@@ -41,6 +41,8 @@ def replay(args):
         or cap["ratio"] != 4
     ):
         raise ValueError("incompatible captures")
+    if args.save_residual:
+        args.lengths = range(1, len(cap["tokens"]) + 1)
     total = max(args.lengths)
     if min(args.lengths) < (1 if args.cold else 2048) or total > len(cap["tokens"]):
         raise ValueError("requested lengths outside replay range")
@@ -151,56 +153,6 @@ def replay(args):
     packed_attention = catalog.resolve(selected)
     packed_pages = combined_cache.reshape(pages, 128, 2, kv, dim)
     keys, values = torch.cat(logical_k), torch.cat(logical_v)
-    if args.cold:
-        from kernels.w8a8.qsa import PairedKVSequence
-
-        # Poison uncommitted slots so an accidental read of an unwritten tail is visible.
-        seq = PairedKVSequence(
-            torch.full_like(packed_pages, float("nan")), mapping, packed_attention
-        )
-        checks = []
-        for n in sorted(set(args.lengths)):
-            if seq.length < n - 1:
-                seq.append(
-                    keys[seq.length : n - 1].npu(), values[seq.length : n - 1].npu()
-                )
-            seq.append(keys[n - 1 : n].npu(), values[n - 1 : n].npu())
-            full, tail = divmod(n, 4)
-            if full <= 512:
-                group = torch.arange(full)
-            else:
-                scores = (
-                    (
-                        cap["query"][n - 1].float()
-                        @ cap["compressed_keys"][:full].float().T
-                    )
-                    .clamp_min(0)
-                    .sum(0)
-                )
-                group = scores.topk(512).indices
-            ids = torch.cat(
-                (
-                    (group.sort().values[:, None] * 4 + torch.arange(4)).flatten(),
-                    torch.arange(n - tail, n),
-                )
-            )
-            q = queries[n]
-            expected = F.scaled_dot_product_attention(
-                q.reshape(kv, h // kv, dim),
-                keys[ids].npu().transpose(0, 1),
-                values[ids].npu().transpose(0, 1),
-                scale=dim**-0.5,
-            ).reshape_as(q)
-            diff = compare(seq.attend(q, group.int().npu()), expected)
-            checks.append({"length": n, **diff})
-            if diff["different"]:
-                raise ValueError(f"cold cache differs at {n}: {diff}")
-        return {
-            "layer": layer,
-            "selected": selected,
-            "written_tokens": seq.length,
-            "checks": checks,
-        }
     if args.moe:
         from types import SimpleNamespace
         from models.qwen38 import w8a8
@@ -231,6 +183,91 @@ def replay(args):
             torch.device("npu", 0),
             w8a8,
         )
+
+        def complete(x, projected, injection):
+            residual = reference_combine(x, projected, injection, cfg["hc_count"])
+            block, _, injection2 = reference_mix(
+                residual, mn, mu, mm, cfg["hc_count"], cfg["rms_norm_eps"]
+            )
+            moe = w8a8.forward(
+                Catalog(planned_experts), model, block.float(), experts
+            ).to(x.dtype)
+            return reference_combine(residual, moe, injection2, cfg["hc_count"])
+
+    if args.cold:
+        from kernels.w8a8.qsa import PairedKVSequence
+
+        # Poison uncommitted slots so an accidental read of an unwritten tail is visible.
+        seq = PairedKVSequence(
+            torch.full_like(packed_pages, float("nan")), mapping, packed_attention
+        )
+        checks = []
+        output = torch.empty_like(prev["output"]) if args.save_residual else None
+        for n in sorted(set(args.lengths)):
+            if seq.length < n - 1:
+                seq.append(
+                    keys[seq.length : n - 1].npu(), values[seq.length : n - 1].npu()
+                )
+            seq.append(keys[n - 1 : n].npu(), values[n - 1 : n].npu())
+            full, tail = divmod(n, 4)
+            if full <= 512:
+                group = torch.arange(full)
+            else:
+                scores = (
+                    (
+                        cap["query"][n - 1].float()
+                        @ cap["compressed_keys"][:full].float().T
+                    )
+                    .clamp_min(0)
+                    .sum(0)
+                )
+                group = scores.topk(512).indices
+            ids = torch.cat(
+                (
+                    (group.sort().values[:, None] * 4 + torch.arange(4)).flatten(),
+                    torch.arange(n - tail, n),
+                )
+            )
+            q = queries[n]
+            attn = seq.attend(q, group.int().npu())
+            if output is not None:
+                x = prev["output"][n - 1 : n].npu()
+                _, _, injection = reference_mix(
+                    x, norm, up, merged, cfg["hc_count"], cfg["rms_norm_eps"]
+                )
+                act, scale = torch_npu.npu_dynamic_quant(attn.reshape(1, -1) * gates[n])
+                projected = torch_npu.npu_quant_matmul(
+                    act, outw, outs, pertoken_scale=scale, output_dtype=q.dtype
+                )
+                output[n - 1 : n].copy_(complete(x, projected, injection).cpu())
+                if n % 1024 == 0:
+                    print(f"materialized {n}/{total}", flush=True)
+                if n not in (1, 3, 4, 127, 128, 129, 2048, 2049, 12288, total):
+                    continue
+            expected = F.scaled_dot_product_attention(
+                q.reshape(kv, h // kv, dim),
+                keys[ids].npu().transpose(0, 1),
+                values[ids].npu().transpose(0, 1),
+                scale=dim**-0.5,
+            ).reshape_as(q)
+            diff = compare(attn, expected)
+            checks.append({"length": n, **diff})
+            if diff["different"]:
+                raise ValueError(f"cold cache differs at {n}: {diff}")
+        if output is not None:
+            if not output.isfinite().all():
+                raise ValueError("nonfinite QSA layer output")
+            tmp = args.save_residual.with_suffix(".partial")
+            torch.save(
+                {"layer": layer, "tokens": prev["tokens"], "output": output}, tmp
+            )
+            tmp.replace(args.save_residual)
+        return {
+            "layer": layer,
+            "selected": selected,
+            "written_tokens": seq.length,
+            "checks": checks,
+        }
     report = []
     for n in args.lengths:
         score = (
@@ -353,21 +390,13 @@ def replay(args):
                 x, norm, up, merged, cfg["hc_count"], cfg["rms_norm_eps"]
             )
 
-            def finish(attn):
-                residual = reference_combine(
-                    x, project(attn), injection, cfg["hc_count"]
-                )
-                block, _, injection2 = reference_mix(
-                    residual, mn, mu, mm, cfg["hc_count"], cfg["rms_norm_eps"]
-                )
-                moe = w8a8.forward(
-                    Catalog(planned_experts), model, block.float(), experts
-                ).to(x.dtype)
-                return reference_combine(residual, moe, injection2, cfg["hc_count"])
-
-            gold = finish(e)
-            errors["layer_fused_eager"] = compare(finish(f), gold)
-            errors["layer_grouped_eager"] = compare(finish(g), gold)
+            gold = complete(x, project(e), injection)
+            errors["layer_fused_eager"] = compare(
+                complete(x, project(f), injection), gold
+            )
+            errors["layer_grouped_eager"] = compare(
+                complete(x, project(g), injection), gold
+            )
         errors["paired_step_separate_step"] = compare(paired_step(), separate_step())
         backends = {"eager": eager, "grouped": grouped, "fused": fused}
         backends.update(separate_step=separate_step, paired_step=paired_step)
@@ -419,7 +448,14 @@ if __name__ == "__main__":
     )
     p.add_argument("--sweep", nargs=2, type=int, metavar=("FIRST", "LAST"))
     p.add_argument("--repeats", type=int, default=16)
+    p.add_argument(
+        "--save-residual",
+        type=Path,
+        help="materialize the complete causal QSA/MoE layer for downstream replay",
+    )
     args = p.parse_args()
+    if args.save_residual:
+        args.moe = args.cold = True
     if args.sweep:
         if args.sweep[1] < args.sweep[0]:
             p.error("empty sweep")
