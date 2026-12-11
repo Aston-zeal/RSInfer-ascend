@@ -12,6 +12,7 @@ services = ["worker.batch@1", "plan@1", "layers.sampler@1", "model@1"]
 optional = ["state.host_cache@1"]
 
 [config]
+"executor.npu_decode_io" = { type = "bool", default = false, binding = "startup", doc = "Batch NPU decode row and position transfers and stage sampled tokens on the host before step completion." }
 # Speculative decoding: built-in chain ("eagle") or a model-provided SpecPlugin.
 "spec.algorithm" = { type = "str", default = "", binding = "startup", doc = "Speculative decoding algorithm: \"\" (off, the default), \"eagle\" (built-in chain), or a custom algorithm handled by model.spec_plugin." }
 "spec.num_steps" = { type = "int", default = 3, binding = "startup", doc = "Draft steps per decode iteration." }

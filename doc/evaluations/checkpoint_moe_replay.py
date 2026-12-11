@@ -88,6 +88,7 @@ def replay(args, device, rank, size):
     weights = load_layer(args.checkpoint, args.layer, cfg, start, count, device, w8a8)
     group = Group() if size > 1 else None
     paired_weights = None
+    fused_weights = None
     if device.type == "npu":
         ops = {"native": unit.native_experts, "grouped": unit.grouped_experts,
                "gmm": unit.gmm_experts, "planned": unit.planned_experts}
@@ -96,6 +97,15 @@ def replay(args, device, rank, size):
             paired_weights["mlp.experts.gate_up_scales"] = torch.cat(
                 [weights["mlp.experts.gate_scales"], weights["mlp.experts.up_scales"]], dim=1)
             ops["planned_paired_scales"] = unit.planned_paired_experts
+        if args.fused_swiglu:
+            import torch_npu
+            torch.npu.config.allow_internal_format = True
+            fused_weights = dict(weights)
+            fused_weights["mlp.experts.gate_up_scales"] = torch.cat(
+                [weights["mlp.experts.gate_scales"], weights["mlp.experts.up_scales"]], dim=1)
+            fused_weights["mlp.experts.fused_gate_up_nz"] = torch_npu.npu_format_cast(
+                weights["mlp.experts.gate_up"].transpose(1, 2).contiguous(), 29)
+            ops["planned_fused_swiglu"] = unit.planned_fused_experts
         sync = torch.npu.synchronize
     else:
         ops = {"reference": unit.routed_experts}
@@ -106,11 +116,28 @@ def replay(args, device, rank, size):
         hidden = torch.randn(rows, cfg.hidden_size, generator=gen).to(device)
         expected = w8a8.forward(Catalog(next(iter(ops.values()))), cfg, hidden, weights, group, start).cpu()
         samples = {k: [] for k in ops}
+        differences = {}
         for name in [*ops, *reversed(ops)] * args.rounds:
             catalog = Catalog(ops[name])
             bank = paired_weights if name == "planned_paired_scales" and paired_weights is not None else weights
+            if name == "planned_fused_swiglu" and fused_weights is not None:
+                bank = fused_weights
             actual = w8a8.forward(catalog, cfg, hidden, bank, group, start)
-            torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+            observed = actual.cpu()
+            if name == "planned_fused_swiglu":
+                if observed.shape != expected.shape or not torch.isfinite(observed).all():
+                    raise ValueError("invalid fused MoE output")
+                mismatch = int((observed != expected).sum())
+                bf16_mismatch = int((observed.bfloat16() != expected.bfloat16()).sum())
+                prior = differences.get(name, {})
+                differences[name] = {
+                    "elements": expected.numel(),
+                    "worst_fp32_mismatches": max(prior.get("worst_fp32_mismatches", 0), mismatch),
+                    "worst_bf16_mismatches": max(prior.get("worst_bf16_mismatches", 0), bf16_mismatch),
+                    "max_abs": max(prior.get("max_abs", 0), (observed - expected).abs().max().item()),
+                }
+            else:
+                torch.testing.assert_close(observed, expected, rtol=0, atol=0)
             if group:
                 dist.barrier()
             sync()
@@ -119,7 +146,7 @@ def replay(args, device, rank, size):
                 w8a8.forward(catalog, cfg, hidden, bank, group, start)
                 sync()
             samples[name].append((time.perf_counter() - tick) * 1000 / args.repeats)
-        results.append({"rows": rows, "samples_ms": samples})
+        results.append({"rows": rows, "samples_ms": samples, "candidate_differences": differences})
     return {"input": "seeded_hidden", "seed": args.seed, "layer": args.layer,
             "rank": rank, "world_size": size, "local_experts": count, "results": results}
 
@@ -131,14 +158,16 @@ def main():
     cli.add_argument("output", type=Path)
     cli.add_argument("--device", choices=("cpu", "npu"), default="npu")
     cli.add_argument("--paired-scales", action="store_true", help="compare packed gate/up dequantization on NPU")
+    cli.add_argument("--fused-swiglu", action="store_true",
+                     help="measure the experimental fused W8A8 gate/up path and report numerical differences")
     cli.add_argument("--layer", type=int, default=0)
     cli.add_argument("--rows", type=int, nargs="+", default=[1, 4, 14, 32])
     cli.add_argument("--seed", type=int, default=921)
     cli.add_argument("--rounds", type=int, default=2)
     cli.add_argument("--repeats", type=int, default=6)
     args = cli.parse_args()
-    if args.paired_scales and args.device != "npu":
-        cli.error("--paired-scales requires the NPU grouped matmul backend")
+    if (args.paired_scales or args.fused_swiglu) and args.device != "npu":
+        cli.error("expert GMM comparisons require the NPU grouped matmul backend")
     if min(*args.rows, args.rounds, args.repeats) <= 0 or args.layer < 0:
         cli.error("positive batch sizes, rounds and repeats and a nonnegative layer are required")
     sys.path.insert(0, str(args.workspace.resolve() / "engine"))

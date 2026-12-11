@@ -198,16 +198,7 @@ def host_gmm_plan(ids, active, experts):
     return counts, (rows, slots, assigned, ends, inverse.reshape(len(ids), width))
 
 
-def grouped_contributions(tokens, scales, probabilities, weights, rows, slots, assigned, ends):
-    torch_npu = import_module("torch_npu")
-
-    def project(x, matrices):
-        return torch_npu.npu_grouped_matmul(
-            [x], [matrices.transpose(1, 2)], group_list=ends,
-            split_item=3, group_type=0, output_dtype=torch.int32)[0]
-
-    pair = project(tokens[rows], weights["gate_up"]).float()
-    step = scales[rows, None]
+def quantize_expert_hidden(pair, step, weights, assigned):
     if "gate_up_scales" in weights:
         gate, up = (pair * step * weights["gate_up_scales"][assigned]).chunk(2, dim=1)
     else:
@@ -218,12 +209,31 @@ def grouped_contributions(tokens, scales, probabilities, weights, rows, slots, a
     scale = hidden.abs().amax(dim=1, keepdim=True) / 127
     scale = torch.where(scale == 0, 1.0, scale)
     quantized = (hidden / scale).round().clamp(-127, 127).to(torch.int8)
+    return quantized, scale
+
+
+def grouped_contributions(tokens, scales, probabilities, weights, rows, slots, assigned, ends, *, fused=False):
+    torch_npu = import_module("torch_npu")
+
+    def project(x, matrices):
+        return torch_npu.npu_grouped_matmul(
+            [x], [matrices.transpose(1, 2)], group_list=ends,
+            split_item=3, group_type=0, output_dtype=torch.int32)[0]
+
+    if fused:
+        quantized, scale = torch_npu.npu_grouped_matmul_swiglu_quant_v2(
+            tokens[rows], [weights["fused_gate_up_nz"]], [weights["gate_up_scales"]],
+            scales[rows], ends, dequant_dtype=torch.float32, quant_dtype=torch.int8)
+        scale = scale.reshape(-1, 1)
+    else:
+        pair = project(tokens[rows], weights["gate_up"]).float()
+        quantized, scale = quantize_expert_hidden(pair, scales[rows, None], weights, assigned)
     down = project(quantized, weights["down"]).float() * scale * weights["down_scales"][assigned]
     return down * probabilities[rows, slots, None]
 
 
 @torch.inference_mode()
-def gmm_experts(tokens, scales, expert_ids, probabilities, active, weights, *, host_plan=False):
+def gmm_experts(tokens, scales, expert_ids, probabilities, active, weights, *, host_plan=False, fused=False):
     experts = validate_experts(tokens, scales, expert_ids, probabilities, active, weights)
     bank = weights["gate_up"]
     if bank.shape != (experts, 2 * weights["gate"].size(1), tokens.size(1)) or bank.dtype != torch.int8:
@@ -234,7 +244,8 @@ def gmm_experts(tokens, scales, expert_ids, probabilities, active, weights, *, h
         if plan is None:
             return output, counts
         rows, slots, assigned, ends, inverse = plan
-        contributions = grouped_contributions(tokens, scales, probabilities, weights, rows, slots, assigned, ends)
+        contributions = grouped_contributions(tokens, scales, probabilities, weights, rows, slots, assigned, ends,
+                                              fused=fused)
         values = torch.cat((contributions, contributions.new_zeros((1, tokens.size(1)))))
         # Bound the FP32 gather to 4 MiB and preserve the reference addition order.
         if inverse.numel() * tokens.size(1) <= 1024 * 1024:
@@ -255,7 +266,8 @@ def gmm_experts(tokens, scales, expert_ids, probabilities, active, weights, *, h
     rows, slots, assigned = rows[order], slots[order], assigned[order]
     device_counts = torch.bincount(assigned, minlength=experts)
     ends = device_counts.cumsum(0)
-    contributions = grouped_contributions(tokens, scales, probabilities, weights, rows, slots, assigned, ends)
+    contributions = grouped_contributions(tokens, scales, probabilities, weights, rows, slots, assigned, ends,
+                                          fused=fused)
     parts = contributions.new_zeros((*ids.shape, tokens.size(1)))
     parts[rows, slots] = contributions
     # Add in the same expert order as the reference without concurrent writes to a row.
@@ -268,6 +280,11 @@ def gmm_experts(tokens, scales, expert_ids, probabilities, active, weights, *, h
 
 def planned_experts(*args):
     return gmm_experts(*args, host_plan=True)
+
+
+def planned_fused_experts(*args):
+    """Replay candidate requiring NZ gate/up weights and contiguous channel scales."""
+    return gmm_experts(*args, host_plan=True, fused=True)
 
 
 def planned_paired_experts(tokens, scales, expert_ids, probabilities, active, weights):

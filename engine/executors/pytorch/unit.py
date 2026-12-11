@@ -173,7 +173,7 @@ class PyTorchExecutor:
                  spec: Speculative | None = None, idle: Callable[[], None] | None = None,
                  stepped: Callable[[], None] | None = None, cache: HostCache | StoreAttachment | None = None,
                  *, spec_plugin: SpecPlugin | None = None,
-                 spec_track_kinds: Sequence[str] | None = None) -> None:
+                 spec_track_kinds: Sequence[str] | None = None, npu_decode_io: bool = False) -> None:
         self.platform, self.batch, self.plans, self.sampler, self.stores = platform, batch, plans, sampler, stores
         self.cache = cache
         """The host tier of the prefix cache (``state.host_cache@1``), attached to ``stores``."""
@@ -197,6 +197,7 @@ class PyTorchExecutor:
         self._dec_h2d_dev: torch.Tensor | None = None
         self._pref_tok_pin: torch.Tensor | None = None
         self._d2h_ring: torch.Tensor | None = None
+        self.npu_decode_io = npu_decode_io
         self._event_ring: list[torch.cuda.Event] = []
         self._event_cursor = 0
         if any("cuda" in getattr(d, "capabilities", ()) for d in platform.devices()) and torch.get_num_threads() > 8:
@@ -322,6 +323,11 @@ class PyTorchExecutor:
                 dev_slot = self._dec_h2d_dev[:, :n_rows]
                 dev_slot.copy_(pin_slot, non_blocking=True)
                 rows_dev_cached, pos = dev_slot[0], dev_slot[1]
+            elif self.npu_decode_io and device.type == "npu":
+                # One contiguous transfer per batch. The allocator owns the pinned source
+                # until the non-blocking copy completes, even with overlapping steps.
+                packet = torch.tensor([[r + 1 for r in rows], positions], dtype=torch.int64, pin_memory=True)
+                rows_dev_cached, pos = packet.to(device, non_blocking=True).unbind()
             else:
                 rows_dev_cached = on_device(torch.tensor([r + 1 for r in rows], dtype=torch.int64), device)
                 pos = on_device(torch.tensor(positions, dtype=torch.int64), device)
@@ -413,6 +419,11 @@ class PyTorchExecutor:
             else:
                 next_token_ids = torch.empty(0, dtype=torch.int32, device=device)
         tokens = next_token_ids
+        if self.npu_decode_io and device.type == "npu" and plan.phase == "decode" and counts is None:
+            # Each pending Step owns its destination. finish() waits for the end event
+            # recorded below before reading it, including when another step is submitted.
+            tokens = torch.empty_like(next_token_ids, device="cpu", pin_memory=True)
+            tokens.copy_(next_token_ids, non_blocking=True)
         if device.type == "cuda":  # async_d2h: into pinned memory, without waiting for the device
             if counts is None and next_token_ids.ndim == 1:
                 n_out = next_token_ids.shape[0]
@@ -487,7 +498,8 @@ class Unit:
         cache = ctx.get("state.host_cache@1")
         executor = PyTorchExecutor(ctx.platform, batch, plans, sampler, stores, spec,
                                    idle if eager_idle is not None else None, getattr(model, "stepped", None), cache,
-                                   spec_plugin=spec_plugin, spec_track_kinds=spec_track_kinds)
+                                   spec_plugin=spec_plugin, spec_track_kinds=spec_track_kinds,
+                                   npu_decode_io=bool(config.get("executor.npu_decode_io")))
         if cache is not None:
             if isinstance(_unwrap(cache), StoreAttachment):
                 attach_ctx = StoreAttachContext(stores, model.assembly.states, executor.synchronize)
