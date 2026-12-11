@@ -55,6 +55,7 @@ def check_worker(ws: Path) -> None:
             "core/kernels",
             "kernels/hc",
             "kernels/reference",
+            "kernels/w8a8",
             "models/qwen4exp",
         )
     ]

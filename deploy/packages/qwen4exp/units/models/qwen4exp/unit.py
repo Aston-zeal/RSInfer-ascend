@@ -8,10 +8,25 @@ class Boundaries:
         self.catalog = catalog
         self._output_logits = output_logits
 
+    def ple_block(self, checkpoint, layer, text, read_weight):
+        from .ple_block import PLEBlock
+
+        return PLEBlock(checkpoint, layer, text, read_weight)
+
     def linear_decode_block(self, text, read_weight, experts):
         from .baseline_layers import LinearDecodeBlock
 
         return LinearDecodeBlock(self.catalog, text, read_weight, experts)
+
+    def sparse_decode_block(self, text, read_weight, experts, project=None):
+        from .baseline_layers import SparseDecodeBlock
+
+        return SparseDecodeBlock(self.catalog, text, read_weight, experts, project)
+
+    def sparse_attention(self, text, read_weight, project=None):
+        from .sparse_attention import SparseAttention
+
+        return SparseAttention(text, read_weight, project)
 
     def prepare_chat(self, hf, messages, processor, resolve_image, **template_options):
         from .chat_inputs import prepare_chat

@@ -25,3 +25,5 @@ actions = ["drain"]  # the engine's gate for changes (doc/specs/empty-apply.md)
 "frontend.response_timeout_s" = { type = "float", default = 120.0, binding = "startup", doc = "Maximum silence between scheduler responses; request cleanup still sends cancellation." }
 "frontend.start_timeout_s" = { type = "float", default = 15.0, binding = "startup" }
 "frontend.shutdown_timeout_s" = { type = "float", default = 10.0, binding = "startup" }
+
+"frontend.forward_vision" = { type = "bool", default = false, binding = "startup", doc = "Forward ordered image-reference chats to scheduler admission." }

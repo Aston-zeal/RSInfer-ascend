@@ -23,7 +23,7 @@ import msgspec
 from core.common.result import Result, Ok, fail
 from core.contracts.columns import Column, ragged
 from core.contracts.records import Sampled
-from core.contracts.requests import FinishReason, NewRequest, TokenEvents
+from core.contracts.requests import VISION_UNAVAILABLE, FinishReason, NewRequest, TokenEvents
 from core.ipc.stream import StreamAddress
 
 
@@ -104,6 +104,8 @@ class RequestTable:
     def add(self, request: NewRequest, *, route: StreamAddress | None = None) -> Result[Request]:
         if request.request in self.requests:
             return fail("sched.reqs", "add", "request id is already live", code="request.duplicate")
+        if request.vision_chat:
+            return fail("sched.reqs", "add", VISION_UNAVAILABLE, code="request.vision_unavailable")
         if request.max_tokens < 1 or request.prompt.dtype != "i64" or not len(request.prompt):
             return fail("sched.reqs", "add", "a nonempty prompt and positive max_tokens are required",
                         code="request.invalid")

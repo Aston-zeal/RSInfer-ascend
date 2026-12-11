@@ -28,7 +28,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from core.contracts.columns import Column
-from core.contracts.requests import ENDED_BY_CHANGE, AbortRequest, FinishReason, NewRequest, Requests, TokenEvents
+from core.contracts.requests import ENDED_BY_CHANGE, VISION_UNAVAILABLE, VisionMessage, VisionPart, AbortRequest, FinishReason, NewRequest, Requests, TokenEvents
 from core.contracts.sampling import SamplingParams
 from frontend.interfaces import Detokenizer, Message, TextStream, Tokenizer
 from frontend.transport import Channel
@@ -106,8 +106,9 @@ class RequestState:
 class FrontendManager:
     def __init__(self, model: str, tokenizer: Tokenizer, detokenizer: Detokenizer, channel: Channel,
                  identity: Callable[[], str], *, max_tokens: int = 4096, max_requests: int = 1024,
-                 response_timeout_s: float = 120.0, paused: Callable[[], bool] = lambda: False) -> None:
+                 response_timeout_s: float = 120.0, paused: Callable[[], bool] = lambda: False, forward_vision: bool = False) -> None:
         self.model, self.tokenizer, self.detokenizer, self.channel = model, tokenizer, detokenizer, channel
+        self.forward_vision = forward_vision
         self._model_json = json.dumps(model, ensure_ascii=False)
         self.identity, self.max_tokens, self.max_requests = identity, max_tokens, max_requests
         self.response_timeout_s = response_timeout_s
@@ -228,7 +229,7 @@ class FrontendManager:
                 state.finished = True
                 # A change forcing the engine empty ended it: the server's doing, retry later (Devin, #42).
                 # Known by the error itself: the scheduler may see the change before this frontend (Codex).
-                status = 503 if events.errors[uid] == ENDED_BY_CHANGE else 400
+                status = {ENDED_BY_CHANGE: 503, VISION_UNAVAILABLE: 501}.get(events.errors[uid], 400)
                 self._ack(UserReply(uid, "", True, error=events.errors[uid], error_status=status))
                 continue
             state.last_epoch = epoch
@@ -264,26 +265,39 @@ class FrontendManager:
         stops = [request.stop] if isinstance(request.stop, str) else request.stop
         if any(not s for s in stops):
             raise HTTPException(400, "stop strings must not be empty")
+        vision_chat: list[VisionMessage] = []
         if chat:
             if not request.messages:
                 raise HTTPException(400, "messages must not be empty")
-            messages: list[Message] = []
+            turns: list[VisionMessage] = []
+            has_image = False
             for message in request.messages:
                 content = message.content
-                if isinstance(content, list):
-                    texts: list[str] = []
-                    for part in content:
-                        if isinstance(part, ChatImage):
-                            raise HTTPException(501, "this scheduler cannot forward vision inputs to the worker")
-                        texts.append(part.text)
-                    content = "".join(texts)
-                messages.append(Message(message.role, content))
-            prompt = await asyncio.to_thread(self.tokenizer.chat, messages)
+                if isinstance(content, str):
+                    turns.append(VisionMessage(message.role, content))
+                    continue
+                parts: list[VisionPart] = []
+                for part in content:
+                    if isinstance(part, ChatImage):
+                        has_image = True
+                        parts.append(VisionPart("image_url", part.image_url.url, part.image_url.detail))
+                    else:
+                        parts.append(VisionPart("text", part.text))
+                turns.append(VisionMessage(message.role, parts))
+            if has_image:
+                if not self.forward_vision:
+                    raise HTTPException(501, VISION_UNAVAILABLE)
+                vision_chat = turns
+                prompt = []
+            else:
+                messages = [Message(m.role, m.content if isinstance(m.content, str) else
+                                    "".join(p.value for p in m.content)) for m in turns]
+                prompt = await asyncio.to_thread(self.tokenizer.chat, messages)
         else:
             if request.prompt is None:
                 raise HTTPException(400, "prompt is required")
             prompt = await asyncio.to_thread(self.tokenizer.encode, request.prompt)
-        if not prompt:
+        if not prompt and not vision_chat:
             raise HTTPException(400, "tokenized prompt must not be empty")
         if len(self.states) >= self.max_requests:
             raise HTTPException(503, "frontend request capacity reached")
@@ -294,7 +308,7 @@ class FrontendManager:
         self.states[uid] = RequestState(self.detokenizer.open(stops), len(prompt), identity, identities=[identity])
         new = NewRequest(uid, Column.of("i64", prompt),
                          SamplingParams(request.temperature, request.top_p, request.top_k, request.seed),
-                         request.max_tokens, [] if request.ignore_eos else list(self.tokenizer.stop_token_ids))
+                         request.max_tokens, [] if request.ignore_eos else list(self.tokenizer.stop_token_ids), vision_chat)
         try:
             sent = await self.channel.send(Requests(new=[new]))
         except asyncio.CancelledError:

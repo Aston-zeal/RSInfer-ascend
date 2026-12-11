@@ -24,6 +24,28 @@ the frontend answers with 503 and ``Retry-After`` (doc/specs/empty-apply.md). Re
 whichever of the scheduler and the frontend saw the change first."""
 
 
+VISION_UNAVAILABLE = "the scheduler has no multimodal prefill worker"
+
+
+class VisionPart(msgspec.Struct, frozen=True, array_like=True):
+    kind: Literal["text", "image_url"]
+    value: str
+    detail: Literal["auto", "low", "high"] = "auto"
+
+
+class VisionMessage(msgspec.Struct, frozen=True):
+    role: str
+    content: str | list[VisionPart]
+
+    def as_chat(self) -> dict[str, object]:
+        if isinstance(self.content, str):
+            return {"role": self.role, "content": self.content}
+        return {"role": self.role, "content": [
+            {"type": "text", "text": part.value} if part.kind == "text" else
+            {"type": "image_url", "image_url": {"url": part.value, "detail": part.detail}}
+            for part in self.content]}
+
+
 class NewRequest(msgspec.Struct, frozen=True):
     request: int
     """Assigned by the frontend; unique while the request lives."""
@@ -32,6 +54,8 @@ class NewRequest(msgspec.Struct, frozen=True):
     sampling: SamplingParams = SamplingParams()
     max_tokens: int = 256
     stop_token_ids: list[int] = []
+    vision_chat: list[VisionMessage] = []
+    """Unprocessed ordered visual prompt; its token column stays empty until preprocessing."""
 
 
 class AbortRequest(msgspec.Struct, frozen=True):

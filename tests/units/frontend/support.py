@@ -119,7 +119,13 @@ class ScriptScheduler:
                             emit(TokenEvents(self.identity, Column.of("i64", [rid]), Column.of("i32", [0, 0]),
                                              Column.of("i64", []), {rid: "abort"}, {rid: self.refuse}))
                             continue
-                        table.add(request, route=route).unwrap()
+                        added = table.add(request, route=route)
+                        if not added.ok:
+                            rid = request.request
+                            emit(TokenEvents(self.identity, Column.of("i64", [rid]), Column.of("i32", [0, 0]),
+                                             Column.of("i64", []), {rid: "abort"},
+                                             {rid: "; ".join(d.reason for d in added.diagnostics)}))
+                            continue
                         replies[request.request] = [*self.text.encode(), 256]
                     for abort in requests.abort:
                         self.aborts.put(abort)
@@ -200,13 +206,13 @@ class Frontend:
     """The real frontend units in a unit runtime, with the host services they use."""
 
     def __init__(self, scheduler: ScriptScheduler | None = None, *, supervisor: FakeSupervisor | None = None,
-                 response_timeout_s: float = 120.0, io_timeout_s: float = 2.0, paused: bool = False) -> None:
+                 response_timeout_s: float = 120.0, io_timeout_s: float = 2.0, paused: bool = False, forward_vision: bool = False) -> None:
         units = [spec("frontend.tokenizer", "tests.units.frontend.support:TokenizerUnit",
                       provides=["frontend.tokenizer@1"], process=["frontend"]),
                  *(UnitSpec(load_manifest(ENGINE / f"frontend/{name}/unit.toml").unwrap())
                    for name in ("detok", "http"))]
         overrides: dict[str, Any] = {"frontend.model": "toy", "frontend.http_bind": BIND, "frontend.http_port": 0,
-                                     "frontend.response_timeout_s": response_timeout_s,
+                                     "frontend.response_timeout_s": response_timeout_s, "frontend.forward_vision": forward_vision,
                                      "frontend.io_timeout_s": io_timeout_s, "frontend.shutdown_timeout_s": 5.0}
         if supervisor is None:
             assert scheduler is not None and scheduler.address is not None

@@ -371,3 +371,27 @@ def test_image_chat_is_rejected_before_text_only_scheduler(serving: tuple[str, S
         assert scheduler.new.empty()
         r=client.post("/v1/chat/completions",json={"model":"toy","messages":[{"role":"user","content":parts[:1]}]})
         assert r.status_code==200
+
+def test_image_chat_crosses_record_stream_and_is_refused_by_text_table():
+    from frontend.http.api import OpenAICompletionRequest
+
+    scheduler = ScriptScheduler()
+    front = Frontend(scheduler, forward_vision=True)
+    try:
+        messages = [{"role": "system", "content": "instruction"}, {"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url":"http://assets.invalid/first"}},
+            {"type":"text", "text":"compare"},
+            {"type":"image_url","image_url":{"url":"http://assets.invalid/second","detail":"high"}}]}]
+        body = {"model":"toy","messages":messages}
+        with httpx.Client(base_url=front.url,timeout=5) as client:
+            response = client.post("/v1/chat/completions",json=body)
+            assert response.status_code == 501, response.text
+            assert "no multimodal prefill worker" in response.text
+            received=scheduler.new.get(timeout=1)
+            assert len(received.prompt)==0
+            assert [turn.as_chat() for turn in received.vision_chat]==OpenAICompletionRequest.model_validate(body).model_dump()["messages"]
+            assert client.post("/v1/completions",json={"model":"toy","prompt":"still serving"}).status_code==200
+            assert not scheduler.new.get(timeout=1).vision_chat
+    finally:
+        front.close()
+        scheduler.close()
