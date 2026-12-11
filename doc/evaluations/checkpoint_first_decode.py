@@ -191,6 +191,7 @@ def run(args):
         platform=SimpleNamespace(
             devices=lambda: [SimpleNamespace(capabilities=["npu"])]
         ),
+        provide={}.__setitem__,
         register=lambda name, item: catalog.register(item),
     )
     HCUnit(ctx, {"hc.cloud_mix": True, "hc.cloud_combine": True})

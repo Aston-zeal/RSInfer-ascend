@@ -10,3 +10,6 @@ services = ["kernels.catalog@1"]
 [config]
 "hc.cloud_combine" = { type = "bool", default = false, binding = "startup", doc = "Fuse residual injection for four BF16 streams on Ascend." }
 "hc.cloud_mix" = { type = "bool", default = false, binding = "startup", doc = "Enable the experimental BF16 cloud_mix implementation for four 2560-wide streams." }
+
+[provides]
+services = ["hc.output_logits@1"]

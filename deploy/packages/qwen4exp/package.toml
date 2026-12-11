@@ -1,0 +1,18 @@
+[package]
+name = "qwen4exp"
+version = "0.1.0"
+category = "feature"
+description = "Native Qwen4Exp prefill and output boundaries for worker model assembly"
+
+[compat]
+python = ">=3.12"
+devices = ["cpu", "npu"]
+
+[requires]
+packages = ["kernels-hc"]
+
+[provides]
+services = ["model.qwen4exp.boundaries@1"]
+
+[entry]
+units_root = "units"

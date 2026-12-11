@@ -4,6 +4,8 @@ from importlib import import_module
 
 import torch.nn.functional as F
 
+from .output_head import output_logits
+
 from core.contracts.kernels import Definition, Implementation, Solution
 
 
@@ -32,6 +34,7 @@ def reference_combine(residual, block, injection, streams):
 
 class Unit:
     def __init__(self, ctx, config):
+        ctx.provide("hc.output_logits@1", output_logits)
         name, ref = "hc.mix@1", "reference.hc_mix"
         register = partial(ctx.register, "kernels.catalog@1")
         register(Definition(name, "Mix BF16 residual streams and return block input, residual and injection", ref))

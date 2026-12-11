@@ -1,0 +1,11 @@
+[unit]
+id = "models.qwen4exp"
+kind = "logic"
+process = ["worker"]
+entry = "models.qwen4exp.unit:Unit"
+
+[requires]
+services = ["hc.output_logits@1"]
+
+[provides]
+services = ["model.qwen4exp.boundaries@1"]

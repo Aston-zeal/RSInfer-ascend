@@ -9,6 +9,7 @@ python = ">=3.12"
 devices = ["cpu", "npu"]
 
 [provides]
+services = ["hc.output_logits@1"]
 capabilities = ["hc.mix@1", "hc.combine@1"]
 
 [entry]

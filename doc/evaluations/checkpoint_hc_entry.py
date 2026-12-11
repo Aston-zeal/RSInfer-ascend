@@ -75,7 +75,7 @@ def replay(args):
               "reference_max_abs": [t.abs().max().item() for t in expected]}
     catalog = KernelCatalog([args.device])
     device_info = SimpleNamespace(capabilities=[args.device])
-    ctx = SimpleNamespace(platform=SimpleNamespace(devices=lambda: [device_info]),
+    ctx = SimpleNamespace(provide={}.__setitem__, platform=SimpleNamespace(devices=lambda: [device_info]),
                           register=lambda service, item: catalog.register(item))
     Unit(ctx, {"hc.cloud_mix": args.device == "npu"})
     norm, down, inject, up = weights
