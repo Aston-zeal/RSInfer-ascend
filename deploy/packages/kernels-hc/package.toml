@@ -1,0 +1,15 @@
+[package]
+name = "kernels-hc"
+version = "0.1.0"
+category = "kernel"
+description = "Gated residual stream mixing for eager workers"
+
+[compat]
+python = ">=3.12"
+devices = ["cpu", "npu"]
+
+[provides]
+capabilities = ["hc.mix@1"]
+
+[entry]
+units_root = "units"

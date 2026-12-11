@@ -1,0 +1,11 @@
+[unit]
+id = "kernels.hc"
+kind = "logic"
+process = ["worker"]
+entry = "kernels.hc.unit:Unit"
+
+[requires]
+services = ["kernels.catalog@1"]
+
+[config]
+"hc.cloud_mix" = { type = "bool", default = false, binding = "startup", doc = "Enable the experimental BF16 cloud_mix implementation for four 2560-wide streams." }

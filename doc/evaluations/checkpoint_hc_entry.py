@@ -4,7 +4,9 @@ from contextlib import ExitStack
 import json
 from pathlib import Path
 from statistics import median
+import sys
 import time
+from types import SimpleNamespace
 
 from safetensors import safe_open
 import torch
@@ -53,6 +55,14 @@ def reference(x, weights, streams, eps):
 
 @torch.inference_mode()
 def replay(args):
+    if args.workspace:
+        sys.path.insert(0, str(args.workspace.resolve() / "engine"))
+    else:
+        repo = Path(__file__).resolve().parents[2]
+        sys.path[:0] = [str(repo / "engine"), str(repo / "deploy/packages/kernels-hc/units")]
+    from core.kernels.unit import KernelCatalog
+    from kernels.hc.unit import Unit
+
     if args.device == "npu":
         import torch_npu
         torch_npu.npu.set_device(0)
@@ -63,33 +73,43 @@ def replay(args):
     result = {"tokens": args.tokens, "streams": streams, "activation_dtype": str(x.dtype),
               "shapes": [list(t.shape) for t in expected],
               "reference_max_abs": [t.abs().max().item() for t in expected]}
-    if args.device == "npu":
-        from cloud_ops_turbo import cloud_mix
-        norm, down, inject, up = weights
-        merged = torch.cat((down, inject))
-
-        def candidate():
-            return cloud_mix(x, norm, up, None, merged, True, streams, eps, weights_packed=0)
-
-        observed = candidate()
+    catalog = KernelCatalog([args.device])
+    device_info = SimpleNamespace(capabilities=[args.device])
+    ctx = SimpleNamespace(platform=SimpleNamespace(devices=lambda: [device_info]),
+                          register=lambda service, item: catalog.register(item))
+    Unit(ctx, {"hc.cloud_mix": args.device == "npu"})
+    norm, down, inject, up = weights
+    merged = torch.cat((down, inject))
+    shape = {"hidden": x.shape[-1] // streams, "streams": streams, "rank": up.shape[1],
+             "bf16": int(x.dtype == torch.bfloat16)}
+    name = "hc.mix@1"
+    selected = catalog.select(name, shape).solution
+    result["selected"] = selected
+    args_mix = (x, norm, up, merged, streams, eps)
+    backends = {s: catalog.resolve(s) for s in (catalog.definition(name).reference, selected)}
+    result["differences"] = {}
+    for solution, fn in backends.items():
+        observed = fn(*args_mix)
         if len(observed) != len(expected):
-            raise ValueError("unexpected cloud_mix outputs")
+            raise ValueError(f"unexpected outputs from {solution}")
         diffs = {}
         for name, a, b in zip(("block_input", "residual", "injection"), expected, observed, strict=True):
             if a.shape != b.shape or a.dtype != b.dtype or not b.isfinite().all():
                 raise ValueError(f"invalid {name} output")
             diffs[name] = {"different": int((a != b).sum()), "elements": a.numel(),
                            "max_abs": (a.float() - b.float()).abs().max().item()}
-        samples = {"reference": [], "cloud_mix": []}
-        for name in ("reference", "cloud_mix", "cloud_mix", "reference") * 2:
-            fn = candidate if name == "cloud_mix" else lambda: reference(x, weights, streams, eps)
+        result["differences"][solution] = diffs
+    if args.device == "npu":
+        solutions = list(backends)
+        samples = {sol: [] for sol in solutions}
+        for sol in (solutions + solutions[::-1]) * 2:
             torch_npu.npu.synchronize()
             start = time.perf_counter()
             for _ in range(args.repeats):
-                fn()
+                backends[sol](*args_mix)
             torch_npu.npu.synchronize()
-            samples[name].append((time.perf_counter() - start) * 1000 / args.repeats)
-        result.update(differences=diffs, samples_ms=samples,
+            samples[sol].append((time.perf_counter() - start) * 1000 / args.repeats)
+        result.update(samples_ms=samples,
                       median_ms={name: median(vals) for name, vals in samples.items()})
     return result
 
@@ -99,6 +119,7 @@ def main():
     cli.add_argument("checkpoint", type=Path)
     cli.add_argument("output", type=Path)
     cli.add_argument("--device", choices=("cpu", "npu"), default="cpu")
+    cli.add_argument("--workspace", type=Path, help="use kernels-hc from an installed RSInfer workspace")
     cli.add_argument("--tokens", type=int, nargs="+", required=True)
     cli.add_argument("--repeats", type=int, default=16)
     args = cli.parse_args()

@@ -323,11 +323,6 @@ class PyTorchExecutor:
                 dev_slot = self._dec_h2d_dev[:, :n_rows]
                 dev_slot.copy_(pin_slot, non_blocking=True)
                 rows_dev_cached, pos = dev_slot[0], dev_slot[1]
-            elif self.npu_decode_io and device.type == "npu":
-                # One contiguous transfer per batch. The allocator owns the pinned source
-                # until the non-blocking copy completes, even with overlapping steps.
-                packet = torch.tensor([[r + 1 for r in rows], positions], dtype=torch.int64, pin_memory=True)
-                rows_dev_cached, pos = packet.to(device, non_blocking=True).unbind()
             else:
                 rows_dev_cached = on_device(torch.tensor([r + 1 for r in rows], dtype=torch.int64), device)
                 pos = on_device(torch.tensor(positions, dtype=torch.int64), device)
