@@ -207,7 +207,14 @@ def run(args):
     )
 
     def sequence(
-        entry, gdn_fast, combine_fast, mix_fast, grouped, pack_ba=False, pack_qkvz=False
+        entry,
+        gdn_fast,
+        combine_fast,
+        mix_fast,
+        grouped,
+        pack_ba=False,
+        pack_qkvz=False,
+        tail_times=None,
     ):
         def mix(x, bank, fast):
             norm, up, merged = bank
@@ -234,6 +241,9 @@ def run(args):
                 ).to(dtype)
 
         for t, x in enumerate(seq):
+            if tail_times is not None and t == len(seq) - args.tail_tokens:
+                torch_npu.npu.synchronize()
+                tail_start = time.perf_counter()
             if ple is not None:
                 k = normalize(F.linear(ple_rows[t], ple["key_proj"]), ple["norm_key"])
                 q = normalize(x, ple["norm_query"])
@@ -288,6 +298,11 @@ def run(args):
                     .to(dtype)
                 )
             outputs.append(block)
+        if tail_times is not None:
+            torch_npu.npu.synchronize()
+            tail_times.append(
+                (time.perf_counter() - tail_start) * 1000 / args.tail_tokens
+            )
         return torch.cat(outputs), state, history
 
     key = {
@@ -317,6 +332,47 @@ def run(args):
             "gdn_combine": (False, True, True, False, True),
             "entry_gdn_combine": (True, True, True, False, True),
         }
+    if args.verify_candidate:
+        candidate = args.verify_candidate
+        if (
+            not args.search
+            or candidate == "reference"
+            or candidate not in key
+            or not 0 < args.tail_tokens <= len(seq)
+        ):
+            raise ValueError(
+                "tail verification requires a search candidate and a valid tail length"
+            )
+        samples = {"reference": [], candidate: []}
+        expected = None
+        mismatches = []
+        for name in ("reference", candidate, candidate, "reference"):
+            got = sequence(*key[name], tail_times=samples[name])
+            # Compare all outputs and both recurrent states outside the timed tail.
+            host = tuple(t.cpu() for t in got)
+            del got
+            if expected is None:
+                if not all(t.isfinite().all() for t in host):
+                    raise ValueError("nonfinite reference outputs")
+                expected = host
+            mismatches.append(
+                [int((a != b).sum()) for a, b in zip(host, expected, strict=True)]
+            )
+        gains = [
+            a - b for a, b in zip(samples["reference"], samples[candidate], strict=True)
+        ]
+        return dict(
+            layer=args.layer,
+            candidate=candidate,
+            tail_tokens=args.tail_tokens,
+            prefix_tokens=len(seq) - args.tail_tokens,
+            tail_ms_per_token=samples,
+            mismatches=mismatches,
+            paired_gain_ms=gains,
+            decision="retain_for_service_trial"
+            if all(g > 0 for g in gains) and not any(any(m) for m in mismatches)
+            else "retain_reference",
+        )
     if args.capture_only:
         output, _, _ = sequence(False, False, False, False, True)
         if not torch.isfinite(output).all():
@@ -401,6 +457,11 @@ if __name__ == "__main__":
         action="store_true",
         help="save one reference-arithmetic pass with grouped experts",
     )
+    p.add_argument(
+        "--verify-candidate",
+        help="compare one shortlisted search candidate over the full trace in ABBA order",
+    )
+    p.add_argument("--tail-tokens", type=int, default=700)
     args = p.parse_args()
     if args.capture_only and (
         not args.save_output or not args.moe or args.search or args.projections

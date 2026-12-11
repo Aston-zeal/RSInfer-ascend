@@ -19,12 +19,48 @@ def main():
         default=Path(__file__).with_name("checkpoint_first_decode.py"),
     )
     parser.add_argument("--lengths", nargs="+", type=int, default=[9, 17])
-    parser.add_argument("--layers", nargs="+", type=int, help="screen only these zero-based layers")
+    parser.add_argument(
+        "--layers", nargs="+", type=int, help="screen only these zero-based layers"
+    )
     args = parser.parse_args()
     if len(set(args.lengths)) < 2 or min(args.lengths) < 1:
         parser.error("require at least two distinct positive prefix lengths")
     config = json.loads((args.checkpoint / "config.json").read_text())["text_config"]
     args.output.mkdir(parents=True, exist_ok=True)
+
+    def verify(decision):
+        layer = decision["layer"]
+        candidate = decision["candidate"]
+        report = args.output / f"tail-{layer}.json"
+        if candidate == decision["baseline"]:
+            return
+        source = args.captures / f"long-residual-{layer - 1}.pt"
+        tokens = torch.load(source, map_location="cpu", weights_only=True)["tokens"]
+        if len(tokens) < 700:
+            return
+        subprocess.run(
+            [
+                sys.executable,
+                str(args.runner),
+                str(args.checkpoint),
+                str(report),
+                "--workspace",
+                str(args.workspace),
+                "--layer",
+                str(layer),
+                "--inputs",
+                str(source),
+                "--moe",
+                "--search",
+                "--verify-candidate",
+                candidate,
+                "--tokens",
+                *map(str, tokens),
+            ],
+            check=True,
+        )
+        print(report.read_text(), flush=True)
+
     for layer, kind in enumerate(config["layer_types"]):
         if args.layers is not None and layer not in args.layers:
             continue
@@ -102,6 +138,7 @@ def main():
             json.dumps(decision, indent=2) + "\n"
         )
         print(json.dumps(decision), flush=True)
+        verify(decision)
 
 
 if __name__ == "__main__":
