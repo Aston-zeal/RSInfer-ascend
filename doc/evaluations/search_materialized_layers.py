@@ -28,16 +28,7 @@ def main():
     config = json.loads((args.checkpoint / "config.json").read_text())["text_config"]
     args.output.mkdir(parents=True, exist_ok=True)
 
-    def verify(decision):
-        layer = decision["layer"]
-        candidate = decision["candidate"]
-        report = args.output / f"tail-{layer}.json"
-        if candidate == decision["baseline"]:
-            return
-        source = args.captures / f"long-residual-{layer - 1}.pt"
-        tokens = torch.load(source, map_location="cpu", weights_only=True)["tokens"]
-        if len(tokens) < 700:
-            return
+    def verify(layer, candidate, report, source, tokens):
         subprocess.run(
             [
                 sys.executable,
@@ -59,7 +50,11 @@ def main():
             ],
             check=True,
         )
-        print(report.read_text(), flush=True)
+        result = json.loads(report.read_text())
+        if result["candidate"] != candidate or result["layer"] != layer:
+            raise ValueError("tail report does not match the requested candidate")
+        print(json.dumps(result), flush=True)
+        return result
 
     for layer, kind in enumerate(config["layer_types"]):
         if args.layers is not None and layer not in args.layers:
@@ -119,18 +114,19 @@ def main():
         }
         if any(any(row["mismatches"] for row in t["errors"][baseline]) for t in trials):
             raise RuntimeError("materialization baseline differs from layer reference")
-        winner = min(
+        ranked = sorted(
             sorted(candidates),
             key=lambda name: sum(
                 t["median_ms"][name] / t["median_ms"][baseline] for t in trials
             ),
-            default=baseline,
         )
+        winner = ranked[0] if ranked else baseline
         decision = dict(
             layer=layer,
             baseline=baseline,
             candidate=winner,
             phase="prefix_screen",
+            ranked_candidates=ranked,
             lengths=args.lengths,
             ratios=[t["median_ms"][winner] / t["median_ms"][baseline] for t in trials],
         )
@@ -138,7 +134,17 @@ def main():
             json.dumps(decision, indent=2) + "\n"
         )
         print(json.dumps(decision), flush=True)
-        verify(decision)
+        if len(previous["tokens"]) >= 700 and ranked:
+            for candidate in ranked:
+                report = args.output / f"tail-{layer}-{candidate}.json"
+                result = verify(layer, candidate, report, source, previous["tokens"])
+                if result["decision"] == "retain_for_service_trial":
+                    break
+                if result["decision"] != "retain_reference":
+                    raise ValueError("unknown long-window decision")
+            (args.output / f"tail-{layer}.json").write_text(
+                json.dumps(result, indent=2) + "\n"
+            )
 
 
 if __name__ == "__main__":

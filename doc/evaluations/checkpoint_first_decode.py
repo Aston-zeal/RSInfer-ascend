@@ -183,7 +183,7 @@ def run(args):
         else None
     )
     ba = qkvz = None
-    if args.projections:
+    if args.projections or args.search:
         ba = torch.cat((g["in_proj_b"], g["in_proj_a"]))
         qkvz = torch.cat((g["in_proj_qkv"], g["in_proj_z"]))
     catalog = KernelCatalog(["npu"])
@@ -327,6 +327,8 @@ def run(args):
     if args.search:
         key = {
             "reference": (False, False, False, False, True),
+            "packed_ba": (False, False, False, False, True, True, False),
+            "packed_qkvz": (False, False, False, False, True, False, True),
             "gdn": (False, True, False, False, True),
             "combine": (False, False, True, False, True),
             "gdn_combine": (False, True, True, False, True),
