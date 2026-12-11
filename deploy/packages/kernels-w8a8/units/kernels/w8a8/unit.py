@@ -206,10 +206,15 @@ def grouped_contributions(tokens, scales, probabilities, weights, rows, slots, a
             [x], [matrices.transpose(1, 2)], group_list=ends,
             split_item=3, group_type=0, output_dtype=torch.int32)[0]
 
-    gate, up = project(tokens[rows], weights["gate_up"]).float().chunk(2, dim=1)
+    pair = project(tokens[rows], weights["gate_up"]).float()
     step = scales[rows, None]
-    hidden = (torch.nn.functional.silu(gate * step * weights["gate_scales"][assigned])
-              * (up * step * weights["up_scales"][assigned]))
+    if "gate_up_scales" in weights:
+        gate, up = (pair * step * weights["gate_up_scales"][assigned]).chunk(2, dim=1)
+    else:
+        gate, up = pair.chunk(2, dim=1)
+        gate = gate * step * weights["gate_scales"][assigned]
+        up = up * step * weights["up_scales"][assigned]
+    hidden = torch.nn.functional.silu(gate) * up
     scale = hidden.abs().amax(dim=1, keepdim=True) / 127
     scale = torch.where(scale == 0, 1.0, scale)
     quantized = (hidden / scale).round().clamp(-127, 127).to(torch.int8)
@@ -263,6 +268,12 @@ def gmm_experts(tokens, scales, expert_ids, probabilities, active, weights, *, h
 
 def planned_experts(*args):
     return gmm_experts(*args, host_plan=True)
+
+
+def planned_paired_experts(tokens, scales, expert_ids, probabilities, active, weights):
+    if "gate_up_scales" not in weights:
+        raise ValueError("paired-scale replay requires a prepacked gate/up scale bank")
+    return gmm_experts(tokens, scales, expert_ids, probabilities, active, weights, host_plan=True)
 
 
 def grouped_experts(*args):
