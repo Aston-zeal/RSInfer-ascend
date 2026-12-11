@@ -1,7 +1,7 @@
 """HyperConnection mix with branch-wise normalization and block injection logits."""
 from functools import partial
+from importlib import import_module
 
-import torch
 import torch.nn.functional as F
 
 from core.contracts.kernels import Definition, Implementation, Solution
@@ -31,7 +31,7 @@ class Unit:
         register(Definition(name, "Mix BF16 residual streams and return block input, residual and injection", ref))
         register(Implementation(Solution(ref, name, __name__ + ":reference_mix"), reference_mix))
         if config["hc.cloud_mix"] and any("npu" in dev.capabilities for dev in ctx.platform.devices()):
-            from cloud_ops_turbo import cloud_mix as op
+            op = import_module("cloud_ops_turbo").cloud_mix
             register(Implementation(Solution("ascend.cloud_hc_mix", name, __name__ + ":cloud_mix", requires=["npu"],
                                              shapes={"streams": [4], "hidden": [2560], "rank": [320], "bf16": [1]}),
                                     partial(cloud_mix, op=op)))
