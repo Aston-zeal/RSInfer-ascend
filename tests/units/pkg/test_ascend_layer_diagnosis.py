@@ -2,6 +2,7 @@
 
 from importlib import import_module
 from pathlib import Path
+from typing import Any
 
 
 def test_route_uses_measured_stage_only_after_exact_rejection(monkeypatch):
@@ -9,7 +10,7 @@ def test_route_uses_measured_stage_only_after_exact_rejection(monkeypatch):
         str(Path(__file__).resolve().parents[3] / "doc/evaluations")
     )
     diagnose = import_module("ascend_layer_diagnosis").diagnosis
-    result = dict(decision="retain_reference", mismatches=[[0, 0, 0]])
+    result: dict[str, Any] = dict(decision="retain_reference", mismatches=[[0, 0, 0]])
     eligible = ["gdn", "combine"]
     plan = diagnose("gdn_combine", result, eligible)
     assert plan["action"] == "collect_paired_stage_times"
