@@ -22,3 +22,5 @@ services = ["kernels.catalog@1"]
 "norm.ascend_gemma_rms" = { type = "bool", default = false, binding = "startup", doc = "Use native FP32 RMSNorm for supported BF16 Gemma activations on Ascend." }
 
 "qsa.w8a8_projections" = { type = "bool", default = false, binding = "startup", doc = "Register packed W8A8 QSA projections for A/B against four individual projections." }
+
+"qsa.paired_kv" = { type = "bool", default = false, binding = "startup", doc = "Register grouped gathers for a paired paged KV cache on single-row QSA decode." }

@@ -412,6 +412,9 @@ class Unit:
         if mode not in ("auto", "baseline", "p71", "skip_routed", "packed", "grouped", "gmm", "planned"):
             raise ValueError(f"unknown w8a8.p71_mode: {mode}")
         npu = any("npu" in dev.capabilities for dev in ctx.platform.devices())
+        if npu and config.get("qsa.paired_kv"):
+            from .qsa import register_group_attention
+            register_group_attention(register)
         if npu and config.get("qsa.w8a8_projections"):
             from .qsa import register_qsa
             register_qsa(register)
