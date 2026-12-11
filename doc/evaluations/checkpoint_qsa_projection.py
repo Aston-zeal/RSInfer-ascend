@@ -67,21 +67,22 @@ def replay(args):
     separate = [(w.T.contiguous(), s) for w, s in zip(matrices, scales, strict=True)]
     packed = torch.cat(matrices).T.contiguous(), torch.cat(scales)
     sizes = [w.size(0) for w in matrices]
+    from core.kernels.unit import KernelCatalog
+    from kernels.w8a8.qsa import register_qsa
+
+    catalog = KernelCatalog(["npu"])
+    register_qsa(catalog.register)
+    name = "qsa.w8a8_projections@1"
+    shape = {"hidden": hidden.shape[-1], "bf16": int(hidden.dtype == torch.bfloat16)}
+    split = catalog.resolve(catalog.select(name, shape, "reference").solution)
+    selected = catalog.select(name, shape, "ascend").solution
+    fused = catalog.resolve(selected)
     report = []
     for rows in args.rows:
         x = hidden[torch.arange(rows, device=hidden.device) % len(hidden)]
 
         def forward(fuse):
-            q, step = torch_npu.npu_dynamic_quant(x)
-
-            def mm(w, s):
-                return torch_npu.npu_quant_matmul(
-                    q, w, s, pertoken_scale=step, output_dtype=torch.bfloat16
-                )
-
-            if fuse:
-                return mm(*packed).split(sizes, dim=-1)
-            return tuple(mm(w, s) for w, s in separate)
+            return (fused if fuse else split)(x, separate, packed, sizes)
 
         baseline = forward(False)
         diffs = [
@@ -98,6 +99,7 @@ def replay(args):
         report.append(
             dict(
                 rows=rows,
+                selected=selected,
                 mismatches=dict(zip(names, diffs)),
                 samples_ms=samples,
                 median_ms={k: statistics.median(v) for k, v in samples.items()},
