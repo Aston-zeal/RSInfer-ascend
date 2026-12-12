@@ -936,11 +936,19 @@ class Scheduler:
                 self._refuse(route, new.request, f"the engine stopped serving at step {self.fault.step}: "
                                                  f"{self.fault.reason}")
                 continue
+            if new.vision_chat and any(getattr(ledger, "caches", True) for ledger in self.ledgers):
+                self._refuse(route, new.request, "visual admission requires a non-caching ledger until prefix keys include image identity")
+                continue
             added = self.table.add(new, route=route)
             if not added.ok:
                 self._refuse(route, new.request, "; ".join(d.reason for d in added.diagnostics))
                 continue
-            if self._ready and (why := self._too_long(self._extent(len(new.prompt), new.max_tokens))):
+            prompt_len = len(added.value.prompt_tokens)
+            if new.vision_chat:
+                self._send(route, TokenEvents(self.identity(), Column.of("i64"), Column.of("i32", [0]),
+                                              Column.of("i64"), prompt_lengths={new.request: prompt_len}),
+                           max(0, self.table.last_submitted))
+            if self._ready and (why := self._too_long(self._extent(prompt_len, new.max_tokens))):
                 self._error(added.value, why)
         for abort in requests.abort:
             request = self.table.get(abort.request)

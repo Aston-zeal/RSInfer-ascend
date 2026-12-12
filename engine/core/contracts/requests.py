@@ -6,7 +6,8 @@ workers are in ``core.contracts.records``.
 
 from __future__ import annotations
 
-from typing import ClassVar, Literal
+from typing import ClassVar, Literal, Protocol
+from contextlib import AbstractContextManager
 
 import msgspec
 
@@ -58,6 +59,16 @@ class NewRequest(msgspec.Struct, frozen=True):
     """Unprocessed ordered visual prompt; its token column stays empty until preprocessing."""
 
 
+class VisionAdmission(Protocol):
+    """Optional worker-backed scheduler service, sched.vision_admission@1.
+
+    Enter only after assets are installed on every eligible worker for request.request.
+    Yield the fully expanded token column. Roll back partial installs on enter failure;
+    exit releases only this request's binding after the last in-flight step retires.
+    """
+    def bind(self, request: NewRequest, /) -> AbstractContextManager[Column]: ...
+
+
 class AbortRequest(msgspec.Struct, frozen=True):
     request: int
     reason: str = ""
@@ -87,3 +98,5 @@ class TokenEvents(msgspec.Struct, frozen=True):
     finished: dict[int, FinishReason] = {}
     errors: dict[int, str] = {}
     """Requests the scheduler refused, with why; they also appear in ``finished`` (``abort``)."""
+    prompt_lengths: dict[int, int] = {}
+    """Expanded visual prompt lengths from admission, independent of token delivery."""

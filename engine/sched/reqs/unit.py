@@ -15,6 +15,7 @@ from __future__ import annotations
 import secrets
 from array import array
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
@@ -23,7 +24,7 @@ import msgspec
 from core.common.result import Result, Ok, fail
 from core.contracts.columns import Column, ragged
 from core.contracts.records import Sampled
-from core.contracts.requests import VISION_UNAVAILABLE, FinishReason, NewRequest, TokenEvents
+from core.contracts.requests import VISION_UNAVAILABLE, VisionAdmission, FinishReason, NewRequest, TokenEvents
 from core.ipc.stream import StreamAddress
 
 
@@ -39,6 +40,7 @@ class Request:
     computed: int = 0
     row: int | None = None
     route: StreamAddress | None = None
+    vision_lease: ExitStack | None = None
     prompt_tokens: Sequence[int] = field(default_factory=tuple)
 
     def __post_init__(self) -> None:
@@ -89,7 +91,8 @@ def token_events(identity: str, outputs: Mapping[int, list[int]],
 class RequestTable:
     """``sched.reqs@1``. Called only by the scheduler's thread; holds no GPU resources."""
 
-    def __init__(self) -> None:
+    def __init__(self, vision: VisionAdmission | None = None) -> None:
+        self.vision = vision
         self.requests: dict[int, Request] = {}
         self.steps: dict[int, Step] = {}
         self.last_submitted = -1
@@ -104,16 +107,31 @@ class RequestTable:
     def add(self, request: NewRequest, *, route: StreamAddress | None = None) -> Result[Request]:
         if request.request in self.requests:
             return fail("sched.reqs", "add", "request id is already live", code="request.duplicate")
-        if request.vision_chat:
-            return fail("sched.reqs", "add", VISION_UNAVAILABLE, code="request.vision_unavailable")
-        if request.max_tokens < 1 or request.prompt.dtype != "i64" or not len(request.prompt):
-            return fail("sched.reqs", "add", "a nonempty prompt and positive max_tokens are required",
-                        code="request.invalid")
-        if request.sampling.seed is None:
-            request = msgspec.structs.replace(request, sampling=msgspec.structs.replace(
-                request.sampling, seed=secrets.randbits(63)))
-        entry = Request(request, route=route)
-        self.requests[request.request] = entry
+        with ExitStack() as resources:
+            visual = bool(request.vision_chat)
+            if visual:
+                if self.vision is None:
+                    return fail("sched.reqs", "add", VISION_UNAVAILABLE, code="request.vision_unavailable")
+                if request.prompt.data or request.max_tokens < 1:
+                    return fail("sched.reqs", "add", "invalid visual request", code="request.invalid")
+                try:
+                    prompt = resources.enter_context(self.vision.bind(request))
+                except Exception as exc:
+                    return fail("sched.reqs", "add", f"visual admission failed: {type(exc).__name__}",
+                                code="request.vision_failed")
+                if len(prompt.data) % 8:
+                    return fail("sched.reqs", "add", "invalid expanded visual prompt", code="request.invalid")
+                request = msgspec.structs.replace(request, prompt=prompt)
+            if request.max_tokens < 1 or request.prompt.dtype != "i64" or not len(request.prompt):
+                return fail("sched.reqs", "add", "a nonempty prompt and positive max_tokens are required",
+                            code="request.invalid")
+            if request.sampling.seed is None:
+                request = msgspec.structs.replace(request, sampling=msgspec.structs.replace(
+                    request.sampling, seed=secrets.randbits(63)))
+            entry = Request(request, route=route)
+            if visual:
+                entry.vision_lease = resources.pop_all()
+            self.requests[request.request] = entry
         return Ok(entry)
 
     def start_step(self, epoch: int, rows: Mapping[int, int], counts: Mapping[int, int] | None = None) -> None:
@@ -262,9 +280,11 @@ class RequestTable:
         entry = self.requests[request]
         if not entry.reclaimable:
             raise ValueError("request still active or has steps in flight")
+        if entry.vision_lease is not None:
+            entry.vision_lease.close()
         return self.requests.pop(request)
 
 
 class Unit:
     def __init__(self, ctx: Any, config: Any) -> None:
-        ctx.provide("sched.reqs@1", RequestTable())
+        ctx.provide("sched.reqs@1", RequestTable(ctx.get("sched.vision_admission@1")))

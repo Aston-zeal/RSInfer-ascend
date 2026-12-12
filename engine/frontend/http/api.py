@@ -213,6 +213,12 @@ class FrontendManager:
         if len(offsets) != len(ids) + 1 or offsets[0] != 0 or offsets[-1] != len(tokens) \
                 or any(a > b for a, b in zip(offsets, offsets[1:])):
             raise ValueError("malformed TokenEvents offsets")
+        for uid, length in events.prompt_lengths.items():
+            state = self.states.get(uid)
+            if state is not None and not state.finished:
+                if length <= 0 or state.prompt_tokens not in (0, length):
+                    raise ValueError("inconsistent expanded prompt length")
+                state.prompt_tokens = length
         now_mono = time.monotonic()
         self._now_sec = int(time.time())
         pieces = {uid: tokens[offsets[i]:offsets[i + 1]] for i, uid in enumerate(ids)}

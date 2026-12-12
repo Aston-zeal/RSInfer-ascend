@@ -8,6 +8,11 @@ class Boundaries:
         self.catalog = catalog
         self._output_logits = output_logits
 
+    def load_decoder(self, checkpoint, device, rank=0, world_size=1, group=None):
+        from .decoder import load_decoder
+
+        return load_decoder(self, checkpoint, device, rank, world_size, group)
+
     def ple_block(self, checkpoint, layer, text, read_weight):
         from .ple_block import PLEBlock
 

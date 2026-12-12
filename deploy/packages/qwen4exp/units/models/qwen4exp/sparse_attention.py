@@ -12,8 +12,6 @@ def checkpoint_projections(read_weight):
     """Bind symmetric checkpoint weights once for the NPU W8A8 decode path."""
     from importlib import import_module
 
-    torch_npu = import_module("torch_npu")
-
     bank = {}
     for suffix in ("q_proj", "k_proj", "v_proj", "o_proj", "indexer.index_qk_proj"):
         name = "self_attn." + suffix
@@ -27,6 +25,20 @@ def checkpoint_projections(read_weight):
         ):
             raise ValueError(f"expected symmetric W8A8 projection {name}")
         bank[name] = weight.T.contiguous(), scale
+
+    if bank["self_attn.q_proj"][0].device.type == "cpu":
+
+        def cpu_project(name, x):
+            values = x.float()
+            scale = values.abs().amax(-1, keepdim=True) / 127
+            scale = torch.where(scale == 0, torch.ones_like(scale), scale)
+            quant = (values / scale).round().clamp(-127, 127).int()
+            matrix, weight_scale = bank[name]
+            return ((quant @ matrix.int()).float() * scale * weight_scale).to(x.dtype)
+
+        return cpu_project
+
+    torch_npu = import_module("torch_npu")
 
     def project(name, x):
         q, step = torch_npu.npu_dynamic_quant(x)
@@ -77,10 +89,13 @@ class SparseAttention:
             for k in ("q_norm", "k_norm", "indexer.q_layernorm", "indexer.k_layernorm")
         ]
 
+        # Checkpoint projections emit BF16 even when RMSNorm weights are FP32.
+        self.cache_dtype = torch.bfloat16 if project is None else self.knorm.dtype
+
     def initial_state(self, capacity):
         if capacity < 1:
             raise ValueError("empty sequence capacity")
-        key = self.knorm.new_empty((capacity, self.kv, self.d))
+        key = self.knorm.new_empty((capacity, self.kv, self.d), dtype=self.cache_dtype)
         return SparseState(
             key,
             torch.empty_like(key),

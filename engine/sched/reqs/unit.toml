@@ -7,5 +7,8 @@ entry = "sched.reqs.unit:Unit"
 [provides]
 services = ["sched.reqs@1"]
 
+[requires]
+optional = ["sched.vision_admission@1"]
+
 [state]
 drain_on_reload = true
