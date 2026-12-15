@@ -1,0 +1,11 @@
+{
+  "engine/core/sched/loop.py": "e4699666dcb569a1bb4de185bbc4fef86de27a8e7cf978b0abed32f23514faff",
+  "engine/core/worker/unit.py": "8ebe74de6cbed22e020ee505ae6daea46c29018438da22e21f4746d2b13a96ae",
+  "engine/executors/pytorch/spec.py": "11b56432e70722dd4aad45e75e3a60f62ade02e38752b7328871f28589adeb12",
+  "engine/executors/pytorch/unit.py": "31d8c9128e7bec89c8306161156d13e7a61656991766e7586b0dc211cc08dd43",
+  "engine/kernels/qwen4exp/ops.py": "914fffbc0aff8f8ccee30f5506017c2e8e6317c902dea068d86b914fc18cd041",
+  "engine/layers/qwen4exp/qsa.py": "4ec577542ddc3d87986c0f246290e55400a9ab39b68440eaccafd75ceab3dcf3",
+  "engine/models/qwen4exp/hc38.py": "25098a9ce0b533d6e548d7a687c469a337c97d24a4064f110073241b759c471f",
+  "engine/models/qwen4exp/model.py": "dccbd71db46f7fd071d080b2217397f52047a6d7ecedfca5d09cf68b1abd49fb",
+  "engine/policies/prefill_first/unit.py": "39ac86d9a8e193a920da6de301ccd9d81ef16dc3e9f55a9b405e9dbabe4ff2fd"
+}
