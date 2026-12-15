@@ -1,5 +1,7 @@
 # RSInfer-Ascend 算子优化移植交接（2026-12-15）
 
+双请求性能目标现已由 DP87 真机三轮全部达成。最新组合结果、双 TP4/EP8 请求调度、832-token 预填分块和 vLLM-Ascend 移植验收顺序，见[DP87 双并发移植交接](2026-12-15-qwen38-dp87-vllm-ascend-porting.md)。本文以下内容记录 GT05 的早期单请求算子交接，不应作为 DP87 双请求验收状态。
+
 ## 交付物与结论
 
 本记录供 vLLM-Ascend 开发者**差分移植** Qwen3.8 W8A8、TP4/EP8、D4（每次验证 4 个候选 token）的 decode 优化。已验收源码是 [GT05 快照](../deploy/optimizations/qwen38-w8a8-gt05/README.md) 的 `overlay/engine/`，14 个文件的校验值见同目录 `sha256.json`；它是 RSInfer 工作区快照，不是可直接覆盖 vLLM-Ascend 的补丁。`experiments/` 中的双并发候选不属于 GT05 验收结果。
