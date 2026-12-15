@@ -2,14 +2,28 @@
 name = "kernels-w8a8"
 version = "0.1.0"
 category = "kernel"
-description = "Routed W8A8 experts for eager workers"
+description = "Native Ascend W8A8 experts and QSA projections with explicit baseline selection"
 
 [compat]
 python = ">=3.12"
 devices = ["cpu", "npu"]
 
 [provides]
-capabilities = ["moe.w8a8_experts@1", "moe.w8a8_shared@1", "qsa.w8a8_projections@1", "qsa.group_attention@1"]
+capabilities = ["moe.w8a8_experts@1", "moe.w8a8_shared@1", "qsa.w8a8_projections@1", "qsa.group_attention@1", "qsa.group_attention_batch@1", "qsa.group_attention_batch_split@1"]
 
 [entry]
 units_root = "units"
+
+[verify]
+pytest = [
+    "tests/test_unit_interfaces.py",
+    "tests/units/pkg/test_w8a8_native_baseline.py",
+    "tests/units/pkg/test_kernels_w8a8_candidates.py",
+    "tests/units/pkg/test_p71_device_candidate.py",
+    "tests/units/pkg/test_w8a8_worker.py",
+    "tests/units/pkg/test_qsa_group_batch_split.py",
+]
+
+[adapt]
+design = "DESIGN.md"
+notes = "Preserve the native split/reference fallback and validate the target checkpoint shapes before enabling packed or grouped candidates."

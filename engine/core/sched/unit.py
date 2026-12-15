@@ -43,7 +43,9 @@ class Unit:
                             quiesce_timeout_s=config["sched.quiesce_timeout_s"],
                             frontend_timeout_s=config["sched.frontend_timeout_s"],
                             idle_wait_s=config["sched.idle_wait_s"], asleep=config["holder.sleep"],
-                            draft_tokens=config["spec.num_draft_tokens"] if config["spec.algorithm"] else 0)
+                            draft_tokens=config["spec.num_draft_tokens"] if config["spec.algorithm"] else 0,
+                            multimodal_spec=bool(config.get("spec.multimodal")),
+                            trace_acceptance=bool(config.get("sched.trace_acceptance")))
         self.loop = Scheduler(
             table=cast(Table, ctx.use("sched.reqs@1")), ledgers=cast(Sequence[Ledger], ctx.use("ledger.domains@1")),
             order=cast(OrderPolicy, ctx.use(ORDER)), compose=cast(ComposePolicy, ctx.use(COMPOSE)),

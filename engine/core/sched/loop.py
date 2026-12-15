@@ -79,6 +79,7 @@ import msgspec
 
 from core.contracts.columns import Column, ragged
 from core.contracts.ledger import Ledger
+from core.contracts.multimodal import VisionImage, VisionRequest
 from core.contracts.policy import Candidate, ComposePolicy, OrderPolicy, StepView, Take
 from core.contracts.records import (
     STEP_PLAN,
@@ -177,6 +178,8 @@ class Settings:
     draft_tokens: int = 0
     """Speculation (doc/specs/mtp.md): 0 off, else ``spec.num_draft_tokens`` D. A decode row then
     verifies D tokens and advances by what it accepts; its KV is reserved for the worst case."""
+    multimodal_spec: bool = False
+    trace_acceptance: bool = False
 
 
 ASLEEP = ("the engine is asleep (holder.sleep): it holds no weights or states. Wake it first "
@@ -726,6 +729,9 @@ class Scheduler:
             self._fail(flight.epoch, 0, f"step {flight.epoch} accepted more than its {self.settings.draft_tokens} "
                                         "draft tokens in a row, or none")
             return
+        if self.settings.trace_acceptance and advanced:
+            print(f"core.sched.verify epoch={flight.epoch} rows={len(advanced)} "
+                  f"accepted={sum(advanced.values())}", file=sys.stderr, flush=True)
         stayed = everywhere - set(ran)
         now = self.clock()
         started = max(flight.since, self._last_retire_at) if self._last_retire_at > 0 else flight.since
@@ -759,7 +765,7 @@ class Scheduler:
             self._stayed(flight, stayed, split, refused_by)
         for row in flight.prefills:  # checkpoint_kv_cache
             request = self.table.get(flight.rows[row])
-            if self._domain(row) in ran and request is not None and not request.finished():
+            if self._domain(row) in ran and request is not None and not request.finished() and not request.input.vision:
                 self._ledger(request).commit(request.input.request, request.prompt_tokens)
         if events is not None:
             self._emit(events, flight.epoch)
@@ -939,6 +945,9 @@ class Scheduler:
             if new.vision_chat and any(getattr(ledger, "caches", True) for ledger in self.ledgers):
                 self._refuse(route, new.request, "visual admission requires a non-caching ledger until prefix keys include image identity")
                 continue
+            if new.vision and self.settings.draft_tokens and not self.settings.multimodal_spec:
+                self._refuse(route, new.request, "multimodal speculative verification is unsupported")
+                continue
             added = self.table.add(new, route=route)
             if not added.ok:
                 self._refuse(route, new.request, "; ".join(d.reason for d in added.diagnostics))
@@ -1057,7 +1066,7 @@ class Scheduler:
             return
         # A request without a row holds nothing; every ledger forgets what it matched of it.
         targets = self.ledgers if request.row is None else [self._ledger(request)]
-        if any(getattr(l, "caches", True) for l in targets):
+        if not request.input.vision and any(getattr(l, "caches", True) for l in targets):
             prompt_len = len(request.prompt_tokens)
             if request.computed <= prompt_len or not request.output_ids:
                 computed: Sequence[int] = request.prompt_tokens[:request.computed]
@@ -1169,7 +1178,7 @@ class Scheduler:
                 # Asked only when this turn has a row for it there: a request further back would lease
                 # items, and run down its wait, before it could start (Ledger.defer).
                 if room[domain] >= 0:
-                    if self.ledgers[domain].defer(rid, request.prompt_tokens):
+                    if not request.input.vision and self.ledgers[domain].defer(rid, request.prompt_tokens):
                         # its prefix is on its way from a lower tier of the cache: it takes no room this turn
                         self.deferring[rid] = domain
                         room[domain] += 1
@@ -1220,7 +1229,8 @@ class Scheduler:
             room[domain] -= 1
             queued[domain] += len(prompt)
             return domain, 0
-        matches = {d: self.ledgers[d].match(rid, prompt) for d in open_}
+        # Token prefixes cannot distinguish two images with the same placeholder grid.
+        matches = {d: 0 if request.input.vision else self.ledgers[d].match(rid, prompt) for d in open_}
         domain = (max(open_, key=lambda d: (d != self.turned_away.get(rid), matches[d], -queued[d], room[d], -d))
                   if balance else max(open_, key=lambda d: (d != self.turned_away.get(rid), matches[d], room[d], -d)))
         room[domain] -= 1
@@ -1257,6 +1267,9 @@ class Scheduler:
         if prompt_tokens > self.settings.token_budget or new_rows > free_rows:
             raise PolicyError(f"{prompt_tokens} prompt tokens and {new_rows} new rows; the budget is "
                               f"{self.settings.token_budget} tokens and {free_rows} rows")
+        # The retry after refused admissions must obey the same phase split.
+        if self.settings.draft_tokens and prompt_tokens:
+            return [t for t in takes if allowed[t.request][0] != "decoding"]
         return takes
 
     def _flight_eta(self, flight: Flight) -> float:
@@ -1362,9 +1375,6 @@ class Scheduler:
                     else:
                         free = []
                     takes = self._decide(waiting_cs, prefilling_cs, view.decoding, view.free_rows)
-                    if self.settings.draft_tokens and any(kinds[t.request][0] != "decoding" for t in takes):
-                        # No mixed step with speculation (SGLang disables mixed chunks): the prompts go first.
-                        takes = [t for t in takes if kinds[t.request][0] != "decoding"]
                     refused = self._carry_out(step, takes, kinds, tokens, free)
                     if not step.rows and refused:
                         takes = self._decide([], prefilling_cs, view.decoding, view.free_rows)
@@ -1431,9 +1441,13 @@ class Scheduler:
                 # Where it would start now (an admission before it in this step may have evicted
                 # part of its prefix): a chunk that reaches no page does not run, and admitting it
                 # would only evict from the cache (Antigravity, #59; PrefillAdder checks first too).
-                if self._chunk(request, ledger.match(rid, request.prompt_tokens), take.tokens) <= 0:
+                # Negative keys preserve length for state tracking without matching token ids.
+                # Vision requests never publish a prefix, including at release.
+                cache_prompt = (range(-1, -1 - len(request.prompt_tokens), -1) if request.input.vision
+                                else request.prompt_tokens)
+                if self._chunk(request, ledger.match(rid, cache_prompt), take.tokens) <= 0:
                     continue
-                got = ledger.admit(rid, request.prompt_tokens, extent, step.epoch)
+                got = ledger.admit(rid, cache_prompt, extent, step.epoch)
                 if got is None:
                     refused = True
                     self.turned_away[rid] = step.base // self.settings.max_batch
@@ -1473,6 +1487,10 @@ class Scheduler:
             for state_kind, (dst, upto) in extra.track.items():
                 step.track.setdefault(state_kind, []).append((row, dst, upto))
             step.rows[row], step.counts[row] = rid, n
+            if request.input.vision:
+                step.multimodal.add(row)
+                if kind == "waiting":
+                    step.vision[row] = list(request.input.vision)
             step.prompt_lengths.append(len(request.prompt_tokens))
             # A speculative decode row starts where the retired steps left it at least; the worker
             # knows where the steps in flight took it (BatchPlan.positions).
@@ -1521,6 +1539,8 @@ class Scheduler:
                     step = steps[self._domain(request.row)]
                     step.added.append(AddedRow(request.row, request.input.request, request.input.sampling))
                     step.assign_all(request.row, self._ledger(request).items(request.input.request))
+                    if request.input.vision and request.row in step.prefill_rows:
+                        step.vision[request.row] = list(request.input.vision)
         records = [self._record(step) for step in steps]
         rows = {row: rid for step in steps for row, rid in step.rows.items()}
         counts = {row: n for step in steps for row, n in step.counts.items()}
@@ -1552,7 +1572,9 @@ class Scheduler:
                           Column.of("u8", step.from_previous), phase, 0, self.settings.draft_tokens,
                           Column.of("i64", step.next_tokens if self.settings.draft_tokens or
                                     (step.prefills and any(t >= 0 for t in step.next_tokens)) else []),
-                          Column.of("i32", step.prompt_lengths if phase != "decode" else []))
+                          Column.of("i32", step.prompt_lengths if phase != "decode" else []),
+                          Column.of("i64", [step.rows[row] for row in step.rows] if step.multimodal else []),
+                          [VisionRequest(row - base, step.rows[row], images) for row, images in step.vision.items()])
         state = StateOps([StateAssign(kind, Column.of("i32", [row - base for row in per_row]),
                                       *ragged("i32", per_row.values())) for kind, per_row in step.assign.items()],
                          [StateCopy(kind, when, Column.of("i32", [src for src, _ in cs]),
@@ -1600,6 +1622,8 @@ class _Step:
     prefill_rows: set[int] = field(default_factory=set[int])
     speculative: set[int] = field(default_factory=set[int])
     next_tokens: list[int] = field(default_factory=list[int])
+    multimodal: set[int] = field(default_factory=set[int])
+    vision: dict[int, list[VisionImage]] = field(default_factory=dict[int, list[VisionImage]])
     prefills: int = 0
     decodes: int = 0
 

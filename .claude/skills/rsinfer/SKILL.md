@@ -363,3 +363,5 @@ $A control status                               # 也可以是 introspect（单�
 ### Ascend 算子与系统调优资料
 
 处理 Ascend 的 profiling、MoE、HCCL、量化、MTP、图回放和 PD 问题时，可先运行 `python doc/evaluations/ascend_knowledge.py --search <术语>`。结果提供固定版本来源、适用范围和对照实验。离线读取原文及回放接入方式见 `doc/ascend-bringup.md`。
+
+**所有模型的移植与优化还必须遵守 `AGENTS.md` 的「模型优化的知识与证据闭环」**：先冻结基线和门禁，形成候选前检索知识并盘点工具，使用冻结契约和分层正确性证据，按 kernel / 步级 / 服务分别测量，增量保留与最终 SLO 分开，并把正负结果、来源和未验证边界回写。涉及新模型移植时同时遵循 `port-model-to-rsinfer` 的对应阶段要求。

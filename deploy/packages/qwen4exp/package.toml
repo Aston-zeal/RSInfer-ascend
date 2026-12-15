@@ -1,19 +1,41 @@
 [package]
 name = "qwen4exp"
 version = "0.1.0"
-category = "feature"
-description = "Native Qwen4Exp prefill and output boundaries for worker model assembly"
+category = "model"
+description = "Qwen3.8 Flash-Next / Qwen4Exp hybrid GDN + sparse QSA + MoE model with W8A8 experts and an MTP draft layer"
+tags = ["qwen", "qwen4exp", "qwen3.8", "hybrid", "gdn", "qsa", "moe", "w8a8", "mtp", "multimodal"]
+license = "Apache-2.0"
 
 [compat]
+rsinfer = ">=0.1.0,<1.0.0"
 python = ">=3.12"
 devices = ["cpu", "npu"]
-
-[requires]
-packages = ["kernels-hc", "kernels-reference", "kernels-w8a8"]
-capabilities = ["op.pack.base@1", "moe.w8a8_experts@1"]
+archs = []
+python_packages = []
 
 [provides]
-services = ["model.qwen4exp.boundaries@1"]
+services = ["model@1", "model.qwen4exp.boundaries@1", "layers.qwen4exp@1", "state.qwen4exp.ple@1"]
+capabilities = ["model@1", "model.qwen4exp@1"]
+models = ["Qwen4ExpForConditionalGeneration"]
+
+[requires]
+packages = ["kernels-hc", "kernels-reference", "kernels-w8a8", "layers-common", "layers-std", "state-kv-paged", "state-gdn-slots"]
+# The engine's scheduler is useless without one order and one compose policy; declaring the
+# capabilities lets the resolver pull whichever implementation the workspace ships.
+capabilities = ["op.pack.base@1", "moe.w8a8_experts@1", "policy.order@1", "policy.compose@1"]
+
+[recommends]
+packages = ["kernels-torch-graph"]
 
 [entry]
 units_root = "units"
+recipe = "recipe.py"
+
+[verify]
+pytest = ["tests/test_config_weights.py", "tests/test_reference_ops.py", "tests/test_gdn_norm.py", "tests/test_qsa_native.py", "tests/test_qsa_decode_batch.py",
+          "tests/test_unit_interfaces.py", "tests/test_ple_context.py", "tests/test_model_assembly.py", "tests/test_baseline_layers.py",
+          "tests/test_multimodal_model.py"]
+
+[adapt]
+design = "DESIGN.md"
+notes = "Hybrid GDN (F32 state) + sparse QSA full attention + four-stream hyper-connections + ngram PLE + W8A8 routed experts; the MTP layer drafts as the same model's DraftModel with F32 weights."

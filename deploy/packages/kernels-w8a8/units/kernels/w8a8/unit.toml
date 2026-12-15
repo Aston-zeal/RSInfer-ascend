@@ -8,6 +8,8 @@ entry = "kernels.w8a8.unit:Unit"
 services = ["kernels.catalog@1"]
 
 [config]
+"gdn.ascend_norm" = { type = "bool", default = false, binding = "startup", doc = "Qwen4Exp BF16 GDN outputs with 128-wide heads use Ascend FP32 RMSNorm followed by the checkpoint sigmoid gate." }
+"gdn.aligned_verify" = { type = "bool", default = false, binding = "startup", doc = "Match single-token GDN gating precision and state reduction layout during speculative verification." }
 "w8a8.offload_gemm" = { type = "bool", default = false, binding = "startup", doc = "Use Ascend for the three GEMMs of a CPU-resident expert layer." }
 
 "w8a8.p71_library" = { type = "str", default = "", binding = "startup", doc = "Experimental P71 shared library for NPU workers with W8A8 2560/640 expert projections." }
@@ -16,11 +18,17 @@ services = ["kernels.catalog@1"]
 
 "w8a8.p71_mode" = { type = "str", default = "auto", binding = "startup", doc = "Select auto (legacy behavior), baseline, p71, packed, grouped, gmm, planned, or diagnostic skip_routed. A control apply reloads the kernel unit at the update barrier." }
 
+"w8a8.grouped_experts" = { type = "bool", default = false, binding = "startup", doc = "Opt-in grouped-GEMM routed experts (ascend.grouped_experts) alongside the default ascend.native_experts. Only the 2560-wide W8A8 experts select it; other widths fall back to native through the declared shapes. Non-INT8 weights or tokens raise. Requires w8a8.p71_mode auto or baseline so native stays the fallback; a control apply reloads the kernel unit at the update barrier." }
+
+"w8a8.grouped_host_plan" = { type = "bool", default = false, binding = "startup", doc = "Use host routing for grouped W8A8 experts (ascend.grouped_host_plan). Requires w8a8.grouped_experts=true and uses the same width gate." }
+
 "gdn.cloud_v2" = { type = "bool", default = false, binding = "startup", doc = "Enable cloud_ops_turbo v2 for supported single-token BF16 GDN decode on Ascend." }
 "gdn.aligned_decode" = { type = "bool", default = false, binding = "startup", doc = "Use the BF16 single-token Ascend recurrence with reference rounding for validated Qwen layouts." }
 "attn.batched_sdpa" = { type = "bool", default = false, binding = "startup", doc = "Batch BF16 Qwen 6-query/1-KV-head decode rows into one SDPA on Ascend." }
 "norm.ascend_gemma_rms" = { type = "bool", default = false, binding = "startup", doc = "Use native FP32 RMSNorm for supported BF16 Gemma activations on Ascend." }
 
-"qsa.w8a8_projections" = { type = "bool", default = false, binding = "startup", doc = "Register packed W8A8 QSA projections for A/B against four individual projections." }
+"qsa.w8a8_projections" = { type = "bool", default = false, binding = "startup", doc = "Register the native split W8A8 QSA baseline and its reference on Ascend. Automatic selection uses ascend.qsa_w8a8_split for BF16 inputs." }
+
+"qsa.packed_projections" = { type = "bool", default = false, binding = "startup", doc = "Additionally enable the experimental packed QSA projection; its declared shapes take precedence, while other BF16 widths fall back to the native split baseline. Requires qsa.w8a8_projections." }
 
 "qsa.paired_kv" = { type = "bool", default = false, binding = "startup", doc = "Register grouped gathers for a paired paged KV cache on single-row QSA decode." }

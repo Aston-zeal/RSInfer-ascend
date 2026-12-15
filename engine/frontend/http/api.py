@@ -29,9 +29,12 @@ from pydantic import BaseModel, Field
 
 from core.contracts.columns import Column
 from core.contracts.requests import ENDED_BY_CHANGE, VISION_UNAVAILABLE, VisionMessage, VisionPart, AbortRequest, FinishReason, NewRequest, Requests, TokenEvents
+from core.contracts.multimodal import MAX_VISION_IMAGES, VisionImage
 from core.contracts.sampling import SamplingParams
 from frontend.interfaces import Detokenizer, Message, TextStream, Tokenizer
 from frontend.transport import Channel
+
+from .images import ImageLimits, resolve_image
 
 CLOSED = "the engine is being changed; retry shortly"
 """Why a request is turned away while a change empties the engine."""
@@ -106,12 +109,14 @@ class RequestState:
 class FrontendManager:
     def __init__(self, model: str, tokenizer: Tokenizer, detokenizer: Detokenizer, channel: Channel,
                  identity: Callable[[], str], *, max_tokens: int = 4096, max_requests: int = 1024,
-                 response_timeout_s: float = 120.0, paused: Callable[[], bool] = lambda: False, forward_vision: bool = False) -> None:
+                 response_timeout_s: float = 120.0, paused: Callable[[], bool] = lambda: False,
+                 forward_vision: bool = False, image_limits: ImageLimits = ImageLimits()) -> None:
         self.model, self.tokenizer, self.detokenizer, self.channel = model, tokenizer, detokenizer, channel
         self.forward_vision = forward_vision
         self._model_json = json.dumps(model, ensure_ascii=False)
         self.identity, self.max_tokens, self.max_requests = identity, max_tokens, max_requests
         self.response_timeout_s = response_timeout_s
+        self.image_limits = image_limits
         self.uid_counter = secrets.randbits(30) << 32
         self.ack_map: dict[int, list[UserReply]] = {}
         self.event_map: dict[int, asyncio.Event] = {}
@@ -272,32 +277,51 @@ class FrontendManager:
         if any(not s for s in stops):
             raise HTTPException(400, "stop strings must not be empty")
         vision_chat: list[VisionMessage] = []
+        vision: list[VisionImage] = []
         if chat:
             if not request.messages:
                 raise HTTPException(400, "messages must not be empty")
-            turns: list[VisionMessage] = []
-            has_image = False
-            for message in request.messages:
-                content = message.content
-                if isinstance(content, str):
-                    turns.append(VisionMessage(message.role, content))
-                    continue
-                parts: list[VisionPart] = []
-                for part in content:
-                    if isinstance(part, ChatImage):
-                        has_image = True
-                        parts.append(VisionPart("image_url", part.image_url.url, part.image_url.detail))
-                    else:
-                        parts.append(VisionPart("text", part.text))
-                turns.append(VisionMessage(message.role, parts))
-            if has_image:
-                if not self.forward_vision:
-                    raise HTTPException(501, VISION_UNAVAILABLE)
-                vision_chat = turns
-                prompt = []
+            messages: list[Message] = []
+            has_images = any(isinstance(part, ChatImage) for message in request.messages
+                             if isinstance(message.content, list) for part in message.content)
+            if has_images:
+                image_count = sum(isinstance(part, ChatImage) for message in request.messages
+                                  if isinstance(message.content, list) for part in message.content)
+                if image_count > MAX_VISION_IMAGES:
+                    raise HTTPException(400, f"at most {MAX_VISION_IMAGES} images are allowed per request")
+                if self.forward_vision:
+                    turns: list[VisionMessage] = []
+                    for message in request.messages:
+                        content = message.content
+                        if isinstance(content, str):
+                            turns.append(VisionMessage(message.role, content))
+                            continue
+                        parts = [VisionPart("image_url", part.image_url.url, part.image_url.detail)
+                                 if isinstance(part, ChatImage) else VisionPart("text", part.text)
+                                 for part in content]
+                        turns.append(VisionMessage(message.role, parts))
+                    vision_chat = turns
+                    prompt = []
+                else:
+                    prepare = getattr(self.tokenizer, "chat_vision", None)
+                    if prepare is None:
+                        raise HTTPException(501, VISION_UNAVAILABLE)
+                    raw_messages = [{"role": message.role,
+                                     "content": message.content if isinstance(message.content, str) else
+                                     [part.model_dump() for part in message.content]}
+                                    for message in request.messages]
+                    try:
+                        prompt, vision = await asyncio.to_thread(
+                            prepare, raw_messages,
+                            lambda url: resolve_image(url, self.image_limits))
+                    except Exception as exc:
+                        raise HTTPException(400, f"invalid multimodal input: {exc}") from exc
             else:
-                messages = [Message(m.role, m.content if isinstance(m.content, str) else
-                                    "".join(p.value for p in m.content)) for m in turns]
+                for message in request.messages:
+                    content = message.content
+                    if isinstance(content, list):
+                        content = "".join(part.text for part in content if not isinstance(part, ChatImage))
+                    messages.append(Message(message.role, content))
                 prompt = await asyncio.to_thread(self.tokenizer.chat, messages)
         else:
             if request.prompt is None:
@@ -314,7 +338,8 @@ class FrontendManager:
         self.states[uid] = RequestState(self.detokenizer.open(stops), len(prompt), identity, identities=[identity])
         new = NewRequest(uid, Column.of("i64", prompt),
                          SamplingParams(request.temperature, request.top_p, request.top_k, request.seed),
-                         request.max_tokens, [] if request.ignore_eos else list(self.tokenizer.stop_token_ids), vision_chat)
+                         request.max_tokens, [] if request.ignore_eos else list(self.tokenizer.stop_token_ids),
+                         vision_chat=vision_chat, vision=vision)
         try:
             sent = await self.channel.send(Requests(new=[new]))
         except asyncio.CancelledError:

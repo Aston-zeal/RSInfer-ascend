@@ -16,9 +16,10 @@ actions = ["drain"]  # a change applies to an empty engine (doc/specs/empty-appl
 
 [reads]
 # What one row of the workers' persistent batch holds (worker.batch; stage2-contract.md §4.3).
-config = ["batch.max_rows", "batch.max_context_len", "holder.sleep", "spec.algorithm", "spec.num_draft_tokens"]
+config = ["batch.max_rows", "batch.max_context_len", "holder.sleep", "spec.algorithm", "spec.num_draft_tokens", "spec.multimodal"]
 
 [config]
+"sched.trace_acceptance" = { type = "bool", default = false, binding = "startup", doc = "Log accepted token totals including the bonus token for each validated speculative step." }
 "sched.workers" = { type = "list", default = [], binding = "startup", doc = "The workers' ProcIds, rank 0 first; one per rank." }
 "sched.frontend_host" = { type = "str", default = "", binding = "startup", doc = "Host of the frontend that writes to the reader requests." }
 "sched.max_batch" = { type = "int", default = 32, binding = "startup", doc = "Rows plans use at most; never more than the workers' batch.max_rows." }

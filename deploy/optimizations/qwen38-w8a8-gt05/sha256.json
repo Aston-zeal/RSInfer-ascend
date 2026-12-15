@@ -1,0 +1,16 @@
+{
+  "engine/models/qwen4exp/model.py": "7a081d422edac53d5316374dcfa5df3dcbea06bf2fc5216a41cc24f6a9855381",
+  "engine/layers/qwen4exp/qsa.py": "0d1a7481a6148eadb2cf2b02c9222f8604053079c29bdf5e02787851cf1e3cc4",
+  "engine/kernels/qwen4exp/ops.py": "8dfa7e56b2c25799175442f08766315ca2d7266694a09fccddd09f82267e3c50",
+  "engine/models/qwen4exp_spec.py": "3bdc82d617254b2a49a934c775a58f211ccf51f842edb9ea8d2cf1c50b8a171a",
+  "engine/layers/gdn/verify_windows.py": "8c3e82092941302f827c36f8c410ff409b850b9534c78a8ae8a1631f741f4718",
+  "engine/layers/gdn/unit.py": "a36f5eb545e89686f2fd0389e8116a40eaa1d0a9746764d6b7a9bdb45f0ffb8b",
+  "engine/executors/pytorch/spec.py": "d9cae8a47723c8e4fe3f6278fd68c9b7dd36f241827a99d647c6ed3f40fb5243",
+  "engine/core/worker/unit.py": "23268a1ed79552ad1c61974b901c7b6472ee0e93296b47292a902609aeebaa26",
+  "engine/executors/pytorch/unit.py": "b32f781392991dae0ecde79afeff3b6dafbf01cde4a47e9c273124336974da1f",
+  "engine/layers/qwen4exp/ple.py": "b2675058a9afa856374e21e4d7807cba039aa849cc071e45d621eae86c98671c",
+  "engine/models/qwen4exp/hc38.py": "e1452a5f1742e74d08b347fc83074a7ca5a0e21faf0450c06fb907fe4aff5f40",
+  "engine/layers/gdn/commit40.py": "37ab2a1fa16c0286e7a5b5c5b0960ad20ad2f0bf078c92fe3777ffc53aa40ca5",
+  "engine/core/plan/unit.py": "8e8767a2aabc6a933f502c340f2edd0f1f05be8aa243094a9fe55e39c1fe0021",
+  "engine/core/sched/loop.py": "adb5f66f37ba9c18fe44857d98123afc86591cdd5e8972be0f9b813c302014f8"
+}

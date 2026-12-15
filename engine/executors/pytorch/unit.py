@@ -139,7 +139,7 @@ class Step:
         return StepStats(self.epoch, self.host_us, self.begin.us_until(self.end), max(idle, 0.0))
 
 
-def check_plan(plan: BatchPlan) -> None:
+def check_plan(plan: BatchPlan, *, multimodal_spec: bool = False) -> None:
     """The rules of ``BatchPlan`` (stage2-contract.md §4.2); a plan that breaks them is a bug of
     the scheduler, not a reason to resync."""
     rows = list(plan.rows.values())
@@ -164,6 +164,24 @@ def check_plan(plan: BatchPlan) -> None:
         raise ValueError("next_tokens has one i64 per row when present")
     if plan.tokens.dtype != "i64":
         raise ValueError("tokens is an i64 column")
+    if plan.phase == "decode" and plan.vision:
+        raise ValueError("decode plans must not carry vision pixels")
+    if len(plan.request_ids) and (plan.request_ids.dtype != "i64" or len(plan.request_ids) != len(rows)):
+        raise ValueError("request_ids has one i64 per multimodal row")
+    if (plan.vision or plan.request_ids) and plan.draft_tokens:
+        if not multimodal_spec:
+            raise ValueError("multimodal speculative verification is unsupported")
+        if plan.phase == "mixed" or (plan.phase == "prefill" and
+                                     (not plan.prompt_lengths or not plan.next_tokens)):
+            raise ValueError("multimodal speculation requires separate phases and prefill lengths and tails")
+    by_row = dict(zip(rows, plan.request_ids.values(), strict=False)) if len(plan.request_ids) else {}
+    if len({item.row for item in plan.vision}) != len(plan.vision):
+        raise ValueError("duplicate vision row")
+    for item in plan.vision:
+        if item.row not in rows or by_row.get(item.row) != item.request:
+            raise ValueError("vision payload does not match its row and original request")
+    if plan.vision and not plan.prompt_lengths:
+        raise ValueError("multimodal prefill needs original prompt lengths")
 
 
 class PyTorchExecutor:
@@ -173,7 +191,9 @@ class PyTorchExecutor:
                  spec: Speculative | None = None, idle: Callable[[], None] | None = None,
                  stepped: Callable[[], None] | None = None, cache: HostCache | StoreAttachment | None = None,
                  *, spec_plugin: SpecPlugin | None = None,
-                 spec_track_kinds: Sequence[str] | None = None, npu_decode_io: bool = False) -> None:
+                 spec_track_kinds: Sequence[str] | None = None, npu_decode_io: bool = False,
+                 multimodal_spec: bool = False) -> None:
+        self.multimodal_spec = multimodal_spec
         self.platform, self.batch, self.plans, self.sampler, self.stores = platform, batch, plans, sampler, stores
         self.cache = cache
         """The host tier of the prefix cache (``state.host_cache@1``), attached to ``stores``."""
@@ -237,7 +257,7 @@ class PyTorchExecutor:
             raise ValueError("a speculative plan reached a worker with speculation off (spec.algorithm)")
         if not len(plan.rows):
             return self._empty(epoch, delta, plan, state, start)
-        check_plan(plan)
+        check_plan(plan, multimodal_spec=self.multimodal_spec)
         reason = self.batch.check(delta, plan)
         if reason:
             if self.idle is not None:
@@ -443,7 +463,8 @@ class PyTorchExecutor:
         unless the plans require graphs. The scheduler's ``bucket`` is only a hint."""
         phase = "decode" if plan.phase == "decode" else "prefill"
         eager = self.plans.get(PlanKey(phase, 0))
-        fits = [b for b in self.plans.buckets(phase) if b >= len(plan.rows)] if phase == "decode" else []
+        fits = [] if len(plan.request_ids) else ([b for b in self.plans.buckets(phase) if b >= len(plan.rows)]
+                                                if phase == "decode" else [])
         if phase == "decode" and not fits and self.plans.required:
             raise StaleGraph(f"no ready decode graph holds {len(plan.rows)} rows, and graphs are required; "
                              "no state was changed")
@@ -476,6 +497,13 @@ class Unit:
         batch, plans, sampler = ctx.use("worker.batch@1"), ctx.use("plan@1"), ctx.use("layers.sampler@1")
         draft_tokens = spec_draft_tokens(config, model)
         raw_plugin = getattr(model, "spec_plugin", None)
+        multimodal_spec = bool(config.get("spec.multimodal"))
+        if multimodal_spec and (
+            not draft_tokens or raw_plugin is not None or config.get("plan.cuda_graph") == "required"
+            or not all(callable(getattr(model, name, None))
+                       for name in ("forward_multimodal_hidden", "draft_multimodal"))
+        ):
+            raise ValueError("spec.multimodal requires an eager-compatible multimodal chain model")
         spec_plugin: SpecPlugin | None = cast(SpecPlugin, raw_plugin) if (draft_tokens and raw_plugin is not None) else None
         spec = None
         if draft_tokens and spec_plugin is None:
@@ -494,7 +522,8 @@ class Unit:
         executor = PyTorchExecutor(ctx.platform, batch, plans, sampler, stores, spec,
                                    idle if eager_idle is not None else None, getattr(model, "stepped", None), cache,
                                    spec_plugin=spec_plugin, spec_track_kinds=spec_track_kinds,
-                                   npu_decode_io=bool(config.get("executor.npu_decode_io")))
+                                   npu_decode_io=bool(config.get("executor.npu_decode_io")),
+                                   multimodal_spec=multimodal_spec)
         if cache is not None:
             if isinstance(_unwrap(cache), StoreAttachment):
                 attach_ctx = StoreAttachContext(stores, model.assembly.states, executor.synchronize)

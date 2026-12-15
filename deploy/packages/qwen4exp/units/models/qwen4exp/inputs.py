@@ -34,12 +34,22 @@ class PrefillLayout:
             raise ValueError("incompatible vision/text projection or HC layout")
         return layout
 
-    def residual(self, token_ids, embedding, images=()):
-        """images are (placeholder start, processor grid THW, projected rows) in prompt order."""
+    def residual(self, token_ids, embedding, images=(), *, prompt_offset=0, prompt_length=None):
+        """Merge full-image rows, or their intersection with one prompt chunk.
+
+        ``images`` are (placeholder start, processor grid THW, projected rows) in original
+        prompt order. ``prompt_offset`` maps those global spans into ``token_ids``; the default
+        zero preserves the original whole-prompt behavior.
+        """
         if token_ids.ndim != 1 or token_ids.dtype not in (torch.int32, torch.int64):
             raise ValueError("expected one flattened prompt of integer token ids")
         if embedding.ndim != 2 or embedding.shape[1] != self.hidden:
             raise ValueError("invalid token embedding shape")
+        if prompt_offset < 0:
+            raise ValueError("negative prompt offset")
+        total = token_ids.numel() + prompt_offset if prompt_length is None else int(prompt_length)
+        if total < prompt_offset + token_ids.numel():
+            raise ValueError("prompt chunk exceeds the original prompt")
         mask = torch.zeros_like(token_ids, dtype=torch.bool)
         end = 0
         features = []
@@ -53,11 +63,14 @@ class PrefillLayout:
                 or rows.shape != (count, self.hidden)
             ):
                 raise ValueError("vision rows differ from merged grid")
-            if start < end or start + count > token_ids.numel():
+            if start < end or start + count > total:
                 raise ValueError("unordered, overlapping or out-of-range image span")
             end = start + count
-            mask[start:end] = True
-            features.append(rows)
+            lo, hi = max(start, prompt_offset), min(end, prompt_offset + token_ids.numel())
+            if lo < hi:
+                local = lo - prompt_offset
+                mask[local:local + hi - lo] = True
+                features.append(rows[lo - start:hi - start])
         if not torch.equal(mask, token_ids == self.image_token):
             raise ValueError("image spans disagree with tokenized placeholders")
         if features:

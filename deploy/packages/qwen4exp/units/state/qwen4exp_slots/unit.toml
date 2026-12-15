@@ -1,0 +1,11 @@
+[unit]
+id = "state.qwen4exp_slots"
+kind = "state"
+process = ["worker"]
+entry = "state.qwen4exp_slots.unit:Unit"
+
+[requires]
+services = ["state.holder@1"]
+
+[provides]
+services = ["state.qwen4exp.ple@1"]

@@ -16,6 +16,7 @@ from typing import ClassVar, Literal
 import msgspec
 
 from core.contracts.columns import Column
+from core.contracts.multimodal import VisionRequest
 from core.contracts.sampling import SamplingParams
 
 STEP_PLAN = "sched.step_plan@1"
@@ -90,6 +91,11 @@ class BatchPlan(msgspec.Struct, frozen=True):
     prompt_lengths: Column = Column("i32")
     """Optional original prompt lengths, one per row. Bounded decoder replay uses the entire
     prompt suffix across chunk boundaries. Empty: older producers use full decoder replay."""
+
+    request_ids: Column = Column("i64")
+    """Optional original request ids for multimodal prefill/decode position bookkeeping."""
+    vision: list[VisionRequest] = []
+    """Pixels for rows beginning their multimodal prefill; decode plans must leave this empty."""
 
 
 class StateAssign(msgspec.Struct, frozen=True):

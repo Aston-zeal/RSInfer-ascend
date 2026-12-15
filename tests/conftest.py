@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Generator
+from types import ModuleType
 
 import pytest
 
@@ -15,8 +16,9 @@ def _isolate_imports() -> Generator[None]:
     points packages at its snapshots and loads unit code from them only."""
     path = list(sys.path)
     modules = dict(sys.modules)
-    package_paths = {name: list(p) for name, m in sys.modules.items()
-                     if isinstance(p := getattr(m, "__path__", None), list)}
+    # Inspect existing paths without triggering lazy imports through module __getattr__.
+    package_paths = {name: list(p) for name, m in modules.items()
+                     if isinstance(p := vars(m).get("__path__"), list)}
     events.clear()
     yield
     sys.path[:] = path
@@ -30,5 +32,5 @@ def _isolate_imports() -> Generator[None]:
                 setattr(sys.modules[parent], child, mod)
     for name, p in package_paths.items():
         m = sys.modules.get(name)
-        if m is not None and isinstance(getattr(m, "__path__", None), list):
-            m.__path__[:] = p  # type: ignore[index]
+        if isinstance(m, ModuleType) and isinstance(current := vars(m).get("__path__"), list):
+            current[:] = p

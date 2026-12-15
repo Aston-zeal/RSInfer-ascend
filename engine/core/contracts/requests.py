@@ -12,6 +12,7 @@ from contextlib import AbstractContextManager
 import msgspec
 
 from core.contracts.columns import Column
+from core.contracts.multimodal import VisionImage
 from core.contracts.sampling import SamplingParams
 
 REQUESTS = "frontend.requests@1"
@@ -57,6 +58,8 @@ class NewRequest(msgspec.Struct, frozen=True):
     stop_token_ids: list[int] = []
     vision_chat: list[VisionMessage] = []
     """Unprocessed ordered visual prompt; its token column stays empty until preprocessing."""
+    vision: list[VisionImage] = []
+    """Optional processor-aligned images for this request; empty preserves text-only behavior."""
 
 
 class VisionAdmission(Protocol):

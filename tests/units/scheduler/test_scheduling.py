@@ -552,3 +552,21 @@ def test_multi_domain_prefill_interval_coordinates_chunked_prefills_while_decodi
         }
         assert len(joint_epochs) >= 2  # initial (r1, r2) plus coordinated (r3 remaining chunk, r4)
         check(b, [r1, r2, r3, r4])
+
+
+def test_multimodal_chunks_only_send_pixels_at_prefill_admission() -> None:
+    import msgspec
+    from core.contracts.multimodal import VisionImage
+
+    image = VisionImage(14, (1, 4, 4), (16, 2), "bf16", bytes(64))
+    req = msgspec.structs.replace(request(1, [2] * 14 + [99] * 4 + [3] * 9, 3), vision=[image])
+    with bed() as b:
+        b.client.send([req])
+        b.run_until(b.finished(1))
+        check(b, [req])
+        for worker in b.workers:
+            plans = [plan for _, plan, _ in worker.fixture.plans_seen if len(plan.rows)]
+            assert len(plans) >= 3 and plans[-1].phase == "decode"
+            assert all(list(plan.request_ids.values()) == [1] for plan in plans)
+            assert plans[0].vision[0].images == [image]
+            assert all(not plan.vision for plan in plans[1:])
