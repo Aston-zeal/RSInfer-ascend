@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from frontend.interfaces import Message
+from core.contracts.multimodal import MAX_VISION_IMAGE_BYTES, VisionImage
 
 
 def hf_eos_token_ids(path: str) -> set[int]:
@@ -35,6 +36,81 @@ def hf_eos_token_ids(path: str) -> set[int]:
         if eos is not None:
             out |= {int(eos)} if isinstance(eos, int) else {int(e) for e in eos}
     return out
+
+
+def _serialize_pixels(pixels: Any) -> tuple[tuple[int, ...], str, bytes]:
+    """Convert one processor image to bounded wire fields without retaining a torch object."""
+    import torch
+
+    value = pixels.detach().to(device="cpu").contiguous()
+    if value.dtype == torch.float32:
+        dtype, data = "f32", value.numpy().tobytes()
+    elif value.dtype == torch.bfloat16:
+        dtype, data = "bf16", value.view(torch.uint16).numpy().tobytes()
+    else:
+        raise ValueError("processor returned an unsupported vision pixel dtype")
+    return tuple(int(v) for v in value.shape), dtype, data
+
+
+def prepare_vision(hf: Mapping[str, Any], messages: Sequence[Mapping[str, Any]], processor: Any,
+                   resolve_image: Any, **template_options: Any) -> tuple[list[int], list[VisionImage]]:
+    """Apply an HF multimodal chat template and bind every image to its exact placeholder span."""
+    vision = hf.get("vision_config") or {}
+    if vision.get("deepstack_visual_indexes"):
+        raise ValueError("deepstack visual injections are unsupported")
+    image_token = int(hf["image_token_id"])
+    merge = int(vision["spatial_merge_size"])
+    if merge < 1:
+        raise ValueError("invalid vision spatial merge size")
+    chat, images = [], []
+    for message in messages:
+        content = message["content"]
+        if not isinstance(content, str):
+            normalized = []
+            for part in content:
+                if part["type"] == "image_url":
+                    source = part["image_url"]
+                    if source.get("detail", "auto") != "auto":
+                        raise ValueError("explicit image detail is unsupported")
+                    images.append(resolve_image(source["url"]))
+                    normalized.append({"type": "image"})
+                elif part["type"] == "text":
+                    normalized.append({"type": "text", "text": part["text"]})
+                else:
+                    raise ValueError("unknown chat content part")
+            content = normalized
+        chat.append({"role": message["role"], "content": content})
+    prompt = processor.apply_chat_template(chat, tokenize=False, add_generation_prompt=True, **template_options)
+    batch = processor(text=[prompt], images=images or None, return_tensors="pt")
+    ids = [int(v) for v in batch["input_ids"][0].tolist()]
+    placeholders = [index for index, token in enumerate(ids) if token == image_token]
+    if not images:
+        if placeholders:
+            raise ValueError("image placeholders without images")
+        return ids, []
+    pixels, grid = batch["pixel_values"], batch["image_grid_thw"]
+    if pixels.ndim != 2 or pixels.numel() * pixels.element_size() > MAX_VISION_IMAGE_BYTES:
+        raise ValueError("vision patch matrix has invalid dimensions or exceeds the request byte limit")
+    grids = [[int(v) for v in row] for row in grid.tolist()]
+    if len(grids) != len(images) or sum(t * h * w for t, h, w in grids) != pixels.shape[0]:
+        raise ValueError("processor image count or patch count mismatch")
+    out: list[VisionImage] = []
+    patch_offset = placeholder_offset = 0
+    for t, h, w in grids:
+        if t != 1 or min(h, w) < 1 or h % merge or w % merge:
+            raise ValueError("only spatially divisible single-image grids are supported")
+        count = (h // merge) * (w // merge)
+        positions = placeholders[placeholder_offset:placeholder_offset + count]
+        if len(positions) != count or positions[-1] - positions[0] + 1 != count:
+            raise ValueError("processor placeholders differ from image grid")
+        patches = t * h * w
+        shape, dtype, data = _serialize_pixels(pixels[patch_offset:patch_offset + patches])
+        out.append(VisionImage(positions[0], (t, h, w), shape, dtype, data))
+        patch_offset += patches
+        placeholder_offset += count
+    if placeholder_offset != len(placeholders):
+        raise ValueError("unbound image placeholders")
+    return ids, out
 
 
 class HFTokenizer:
@@ -58,6 +134,8 @@ class HFTokenizer:
         self.bos = int(bos) if add_bos else None
         """The token a prompt starts with, when the tokenizer does not put it there itself."""
         self.template_kwargs = dict(template_kwargs or {})
+        self.vision_path = model_path or path
+        self._vision_processor: Any = None
 
     @property
     def stop_token_ids(self) -> Sequence[int]:
@@ -74,6 +152,15 @@ class HFTokenizer:
             [{"role": m.role, "content": m.content} for m in messages],
             tokenize=False, add_generation_prompt=True, **self.template_kwargs)
         return self.encode(str(prompt))
+
+    def chat_vision(self, messages: Sequence[Mapping[str, Any]], resolve_image: Any) -> tuple[list[int], list[VisionImage]]:
+        """Optional multimodal capability; plain ``chat`` remains byte-for-byte unchanged."""
+        if self._vision_processor is None:
+            module = importlib.import_module("transformers")
+            self._vision_processor = module.AutoProcessor.from_pretrained(
+                self.vision_path, local_files_only=True, trust_remote_code=True)
+        hf = json.loads(Path(self.vision_path, "config.json").read_text(encoding="utf-8"))
+        return prepare_vision(hf, messages, self._vision_processor, resolve_image, **self.template_kwargs)
 
     def decode(self, tokens: Sequence[int]) -> str:
         if not tokens:

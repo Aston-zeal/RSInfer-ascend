@@ -71,8 +71,10 @@ markers = [
 
 [tool.pyright]
 include = ["engine", "tests", "deploy"]
-extraPaths = ["engine", "."]
+exclude = ["deploy/optimizations"]
+extraPaths = ["deploy/packages/qwen4exp/units", "deploy/packages/kernels-w8a8/units", "deploy/packages/kernels-hc/units", "engine", "."]
 pythonVersion = "3.12"
+pythonPlatform = "Linux"
 typeCheckingMode = "strict"
 reportMissingTypeStubs = false
 reportPrivateUsage = false

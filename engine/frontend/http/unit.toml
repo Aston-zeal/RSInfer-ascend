@@ -25,3 +25,6 @@ actions = ["drain"]  # the engine's gate for changes (doc/specs/empty-apply.md)
 "frontend.response_timeout_s" = { type = "float", default = 120.0, binding = "startup", doc = "Maximum silence between scheduler responses; request cleanup still sends cancellation." }
 "frontend.start_timeout_s" = { type = "float", default = 15.0, binding = "startup" }
 "frontend.shutdown_timeout_s" = { type = "float", default = 10.0, binding = "startup" }
+"frontend.image_fetch_timeout_s" = { type = "float", default = 10.0, binding = "startup", doc = "Timeout for one http(s) image fetch." }
+"frontend.image_max_bytes" = { type = "int", default = 67108864, binding = "startup", doc = "Maximum encoded bytes of one image." }
+"frontend.image_max_pixels" = { type = "int", default = 40000000, binding = "startup", doc = "Maximum decoded pixels of one image." }

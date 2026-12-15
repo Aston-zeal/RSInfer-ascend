@@ -23,6 +23,17 @@ description: Port a new LLM architecture (e.g., Llama, Qwen, DeepSeek, or hybrid
 
 ---
 
+## 知识库与工具使用（所有阶段强制）
+
+所有模型移植与后续性能优化都遵守 [AGENTS.md](../../../AGENTS.md) 的「模型优化的知识与证据闭环」。本 Skill 的阶段门禁之外，还必须执行：
+
+- **Stage 0**：检索 `doc/evaluations/ascend_knowledge.py --search <术语>`，并盘点 CANNBot、msAgent、AKA、profiler、编译器和上游源码的实际路径/版本。无命中、缺失或未核实均如实记录，不得据此编造策略或工具。
+- **Stage 0–2**：组件映射和候选契约同时记录知识卡片、固定来源、当前实际 baseline 与可复用 seed；上游参考实现只用于形成正确且公平的起点，不能用预期收益替代验收。
+- **Stage 3–4**：分别保存独立算子、最小层集、单 rank、多 rank、整模与业务服务证据。profiling 与正式计时分窗，候选与当前最佳基线交替复测，并记录实际 solution、图/回退状态及投机解码有效产出。
+- **Stage 5**：交接结果必须包含 `knowledge`、`tools`、`inputs`、`baseline`、`candidate`、`decision`、`unverified`，以及负收益和失败原因。增量收益是否保留与最终 SLO 是否达标分开判断；满足精度门槛的可复现增量收益可以保留并继续叠加。
+
+---
+
 ## 六阶段标准工作流与强制门禁（Gates）
 
 每个阶段必须满足对应的 **门禁（Gate）** 后才能进入下一阶段。

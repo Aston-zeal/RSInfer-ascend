@@ -4,6 +4,7 @@
 __pycache__/
 .pytest_cache/
 .hypothesis/
+/.runs/
 /oss_run_rsinfer_cuda_graph/
 /tests/test_ossrun.py
 /.ossrun-artifacts/

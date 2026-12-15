@@ -16,6 +16,8 @@
 
 ## 开发方式：在跑着的引擎上热改（2026-11-10）
 
+**特性验证规则（Ascend）**：确认热切换安全的特性全部复用已部署的引擎，通过控制面热切换验证。存在风险、无法确认安全或要求重启的特性，使用独立部署验证。开发和 CPU 对拍可以并行，同组 NPU 上的性能测量串行进行。按 [Ascend 特性验证流程](doc/ascend-bringup.md#feature-validation) 检查重载范围、状态和图缓存，记录选择依据与实际生效证据。
+
 - 默认这样开发：按这次需要把引擎拉起来，改完用 `apply` 生效，而不是每次改完都冷启动。开发本身也就是在测热更新机制（变更协议、单元运行时的重载、`core.deps` 的计划）。怎么起、怎么改、哪些行为是正常的，见 skill「在跑着的引擎上热改」。
 - **每次起引擎或 `control apply` 后必须核查 CUDA Graph 是否真的生效（高危坑：静默回退 eager）**：`plan.cuda_graph = auto` 在图显存超限（`plan.graph_memory_bytes` 默认仅 `1 GiB`，例如 64 层 `Qwen3.8` 开 MTP 时 12 桶 `verify+draft` 图约需 `~1.12 GiB`，会直接放弃录图静默退回 eager，传 `--graph-memory-bytes 2147483648` 即可）、存在 `capturable=False` 算子、桶未覆盖当前 batch 或图过期（`StaleGraph`）时**不会报错，只会悄悄跑 eager**。启动后看 stderr 的 `CUDA Graph:` 摘要、热改后查 worker 日志（`<run>/host-a/snapshots/.run/worker-*/log`）最后一条 `core.plan:` JSON，确认 `cuda_graph.buckets` 非空且 `reason` 为空；做性能验证或确认录图时，用 `--cuda-graph required`（且 `--graph-buckets` 需覆盖 `--max-rows`）让任何回退或过期直接 fail-fast。
 - 排查和验证也先在引擎上做（2026-11-11）：把检查临时写进单元的代码里（写在另一份工作区里，不写进仓库；对照参照 kernel、存 logits、包 profiler），apply，发请求，读 worker 的日志；查完去掉再 apply。不要一上来就在 pytest 里另搭一套 worker 栈。做法、好处和注意点见 skill「在引擎里做检查」；最后要留下来的回归测试仍然写成 pytest。
@@ -87,3 +89,16 @@ uv run python tests/framework/formal/run.py --bootstrap --replay [--java /path/t
 2. 执行 `python doc/evaluations/parallel_tuning.py <manifest> --slots <子agent总容量>`。给本轮每个 `launch` 项实际创建或续派子 agent，并将成功派发的项及 agent ID 记入运行目录。协调者是清单的唯一写入者。恢复时先核对实际 agent、设备和作业状态，避免重复执行。派工工具失败的项保持待派。每次接到产物，验证后标记完成并重新调度。没有子 agent 接口的运行环境须记录降级情况。
 3. 同一序列的下一层基线依赖上一层已完整落盘的真实残差。该层候选验收可以与后续层基线并行。只读输入可共享，写入使用独立目录。算子开发、CI、分析和报告无需等空闲 NPU。独立性能作业使用可用的不同物理卡，核对显存和背景负载。跨卡作业申领所有参与卡；服务 A/B 两臂保持同一设备拓扑、输入和背景负载，交替计时。
 4. 共用代码由指定 agent 写入，每项交付提交差异、测试记录和未验证边界。协调者合并并复测跨层组合，再用相同服务入口验证端到端指标和精度。单项失败只阻塞依赖项，其余独立任务继续执行。
+
+## 模型优化的知识与证据闭环
+
+以下要求适用于**后续所有模型的移植、调优和性能迭代**，不限于某个 checkpoint、硬件或一次实验。知识用于提出假设，测量用于裁决；两者不得互相替代。
+
+1. **先冻结基线与验收口径，再改代码。** 记录模型/config/权重、镜像与依赖版本、源码 revision、硬件与 TP/DP/EP/PD 拓扑、真实业务输入、并发/到达率、预热和计时边界。性能报告必须区分未改动的原始基线与已优化的最佳参考，不能把历史数字或其他权重的结果冒充当前实测。精度指标、容差和最终 SLO 必须显式写出；证据不足时保持未验证，不得填成通过。
+2. **形成候选前先检索知识并盘点工具。** 使用 `python doc/evaluations/ascend_knowledge.py --search <术语>` 查询内置索引；没有命中也要记录。按任务需要检查 CANNBot / cannbot-skills / cannbot-knowledge、msAgent、AKA、msprof/msopprof、编译器及算子源码的**实际路径、版本和适用范围**。不存在或未核实的工具写 `missing/unverified`，不得编造。外部知识库和 agent 只能提供策略与候选，不能直接给出有效性能结论。
+3. **每个候选使用冻结、可复现的契约。** 保存真实 shape/dtype/layout、路由与缓存语义、当前实际实现作为 baseline，优先使用已有可用实现作为 seed；独立保存 reference、输入生成、数值验证和计时代码。记录知识卡片 ID、索引 SHA256、固定来源链接/ blob，以及外部工具版本。移植新模型时先满足 `port-model-to-rsinfer` 的数值对齐和基线追平门禁，再引入超越基线的优化。
+4. **按层级建立正确性证据。** 依次验证独立算子、最小异构层集、单 rank、多 rank/通信、完整模型与业务服务；按模型实际语义检查 logits/输出、KV/recurrent/conv 状态、MTP 接受与回滚。合成张量、模拟后端和 fake 工具只能证明契约，不得冒充真实权重、真机或整模证据。
+5. **性能证据分层且闭环。** 分开报告独立 kernel、进程内步级和 HTTP 服务结果，三者不得互相替代。profiling 与正式计时分窗；核对实际 solution、调用次数、图/回退状态和 MTP tokens-per-verify。候选与当前最佳基线使用同一拓扑、输入和背景负载，交替做 baseline→candidate→baseline 并重复测量；QPS 的物理卡/ die 分母不得在候选间改变。
+6. **增量保留与最终 SLO 分开。** 有可复现收益、其他指标无不可接受回退且满足精度门槛的改动可以保留并继续叠加，不因最终 SLO 尚未达成而回退。最终 SLO 达标状态单独报告。噪声内、方向冲突或精度不满足门槛的候选不得冒充收益；负优化、无收益和失败同样保留证据与回退记录。
+7. **结果回写形成新知识。** 每个候选在运行结果/报告中写入 `knowledge`、`tools`、`inputs`、`baseline`、`candidate`、`decision` 和 `unverified` 字段或等价结构。将实际命中、收益、精度、失败原因和适用边界回传给对应研究工具；可复用的通用结论另写带日期的开发记录，不改动旧记录来制造一致性。
+8. **资源和凭据保持隔离。** 默认不全局安装或覆盖算子，不停止归属不明的作业，不与其他实验共享互斥 NPU。用户明确授权的资源操作也要先保存容器/进程/启动配置和恢复路径。密码只从指定环境变量读取，不写入仓库、target、状态、日志、报告或提交。

@@ -63,10 +63,11 @@ class Accepted:
 
 
 def view(rows: Sequence[int], num_tokens: Sequence[int], positions: Sequence[int], phase: str,
-         draft_tokens: int = 0) -> BatchPlan:
+         draft_tokens: int = 0, *, request_ids: Column = Column("i64")) -> BatchPlan:
     """A step as the backends see one forward of it."""
     return BatchPlan(Column.of("i32", rows), Column.of("i32", num_tokens), Column.of("i32", positions),
-                     Column.of("i64", []), Column.of("u8", [0] * len(rows)), phase, 0, draft_tokens)  # type: ignore[arg-type]
+                     Column.of("i64", []), Column.of("u8", [0] * len(rows)), phase, 0,  # type: ignore[arg-type]
+                     draft_tokens, request_ids=request_ids)
 
 
 def track_steps(starts: torch.Tensor, accept_lens: torch.Tensor, grid: int) -> torch.Tensor:
@@ -163,15 +164,16 @@ class Speculative:
         hidden = tables["spec.hidden"][idx].clone()
         token = drafts[:, 0]
         for i in range(d - 2):  # draft_forward: topk 1, each argmax the next one's input
-            logits, hidden = self.plans.draft(batch, view(rows, [1] * bs, [s + i for s in starts], "decode"),
-                                              token, start + i, hidden, lanes)
+            step = view(rows, [1] * bs, [s + i for s in starts], "decode", request_ids=plan.request_ids)
+            logits, hidden = self.plans.draft(batch, step, token, start + i, hidden, lanes)
             token = logits.argmax(dim=-1)
             drafts[:, i + 1] = token
         steps = torch.arange(d, device=device)
         positions_all = (start[:, None] + steps).flatten()
         input_ids = torch.cat([bonus.view(-1, 1), drafts], dim=1).flatten()
-        logits, target_hidden = self.plans.verify(batch, view(rows, [d] * bs, starts, "decode", d), input_ids,
-                                                  positions_all)
+        # One request id per row, even when the target verifies D tokens per row.
+        verify_view = view(rows, [d] * bs, starts, "decode", d, request_ids=plan.request_ids)
+        logits, target_hidden = self.plans.verify(batch, verify_view, input_ids, positions_all)
         logits = logits.view(bs, d, -1)
         params = batch.sampling(rows)
         tokens, accept = self.sampler.accept(logits, drafts, params, start)
@@ -199,7 +201,7 @@ class Speculative:
             event.record()
         # Over the verify step's D positions: a decode view with its draft tokens, which attends as the
         # verify step does (an extend), and replays on its metadata when it was replayed.
-        draft_logits, draft_hidden = self.plans.draft(batch, view(rows, [d] * bs, starts, "decode", d), tokens.flatten(),
+        draft_logits, draft_hidden = self.plans.draft(batch, verify_view, tokens.flatten(),
                                                       positions_all, target_hidden, lanes * d + accept - 1)
         self._keep(rows, draft_logits.argmax(dim=-1), draft_hidden)
         done = Accepted(rows, starts, lengths, event)

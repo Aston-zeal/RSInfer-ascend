@@ -4,8 +4,20 @@ kind = "logic"
 process = ["worker"]
 entry = "models.qwen4exp.unit:Unit"
 
-[requires]
-services = ["hc.output_logits@1", "kernels.catalog@1"]
-
 [provides]
-services = ["model.qwen4exp.boundaries@1"]
+services = ["model@1", "model.qwen4exp.boundaries@1"]
+
+[requires]
+services = ["comm.group@1", "kernels.catalog@1", "state.weights@1", "state.holder@1", "state.kv.paged@1",
+            "state.gdn.slots@1", "state.qwen4exp.ple@1", "layers.qwen4exp@1", "layers.linear@1",
+            "layers.embedding@1", "layers.norm@1", "hc.output_logits@1"]
+
+[reads]
+config = ["sched.domains", "model.path", "model.hf_config", "model.dtype", "state.kv.page_size",
+          "state.kv.dtype", "state.gdn.conv_dtype", "state.gdn.ssm_dtype",
+          # speculation: the target's MTP layer as the draft model (doc/specs/mtp.md)
+          "spec.algorithm", "spec.num_draft_tokens", "batch.max_rows"]
+
+[config]
+"qwen4exp.expert_parallel" = {type="bool", default=false, binding="startup", doc="Shard main and MTP routed experts over the assigned ranks in one scheduling domain."}
+"qwen4exp.ple_max_host_bytes_per_rank" = {type="int", default=137438953472, binding="startup", doc="Host-memory budget of the ngram PLE table per rank; the target's table is about 95.4 GiB and stays in host memory, gathered per token, never copied to the device."}

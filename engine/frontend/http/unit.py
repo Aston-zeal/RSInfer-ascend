@@ -22,6 +22,7 @@ from frontend.interfaces import Detokenizer, Tokenizer
 from frontend.transport import Directory, StepChannel
 
 from .api import FrontendManager, Gate, create_app
+from .images import ImageLimits
 
 
 class Server:
@@ -77,7 +78,11 @@ class Unit:
                                   lambda: str(control.identity), max_tokens=config["frontend.max_tokens"],
                                   max_requests=config["frontend.max_requests"],
                                   response_timeout_s=config["frontend.response_timeout_s"],
-                                  paused=lambda: bool(getattr(control, "paused", False)))
+                                  paused=lambda: bool(getattr(control, "paused", False)),
+                                   image_limits=ImageLimits(
+                                       timeout_s=config["frontend.image_fetch_timeout_s"],
+                                       max_bytes=config["frontend.image_max_bytes"],
+                                       max_pixels=config["frontend.image_max_pixels"]))
         server = Server(manager, config["frontend.http_bind"], config["frontend.http_port"],
                         config["frontend.start_timeout_s"], config["frontend.shutdown_timeout_s"])
         ctx.effect(server.start, "HTTP server and record streams")

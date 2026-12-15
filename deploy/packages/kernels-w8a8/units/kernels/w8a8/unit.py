@@ -297,6 +297,68 @@ def grouped_experts(*args):
     return packed_experts(*args, group_routes=True)
 
 
+def packed_gate_up(weights):
+    """Return gate/up as one [experts, 2 * inner, width] INT8 bank.
+
+    The model loader may hand in two views of the same packed bank, so rebuild the bank as a
+    view when the two slices are adjacent; otherwise copy them once. A caller-supplied
+    ``gate_up`` bank wins.
+    """
+    packed = weights.get("gate_up")
+    if packed is not None:
+        if packed.dtype != torch.int8:
+            raise ValueError("grouped W8A8 experts require an INT8 gate_up bank")
+        return packed
+    gate, up = weights["gate"], weights["up"]
+    inner = gate.shape[1]
+    contiguous = (gate.dtype == torch.int8 and up.dtype == torch.int8
+                  and gate.shape[0] == up.shape[0] and gate.shape[1:] == up.shape[1:]
+                  and gate.stride() == up.stride()
+                  and gate.storage_offset() + inner * gate.stride(1) == up.storage_offset()
+                  and gate.untyped_storage().data_ptr() == up.untyped_storage().data_ptr())
+    if contiguous:
+        return gate.as_strided((gate.shape[0], 2 * inner, gate.shape[2]),
+                               gate.stride(), gate.storage_offset())
+    return torch.cat((gate, up), dim=1)
+
+
+def grouped_gmm_experts(tokens, scales, expert_ids, probabilities, active, weights, *, host_plan=False):
+    """Opt-in grouped GMM arm over the existing W8A8 grouped path.
+
+    It packs gate/up into the bank ``gmm_experts`` expects and keeps the reference arithmetic
+    order, so it must match ``reference.w8a8_experts`` element for element. Shape fallback to
+    ``ascend.native_experts`` is done by the catalog through ``Solution.shapes``; a direct call
+    with the wrong width or non-INT8 weights raises instead of computing a different result.
+    """
+    required = ("gate", "up", "down", "gate_scales", "up_scales", "down_scales")
+    missing = [name for name in required if name not in weights]
+    if missing:
+        raise ValueError("grouped W8A8 experts require weight banks: " + ", ".join(missing))
+    for name in ("gate", "up", "down"):
+        if weights[name].dtype != torch.int8:
+            raise ValueError(f"grouped W8A8 experts require INT8 {name} weights")
+    for name in ("gate_scales", "up_scales", "down_scales"):
+        if weights[name].dtype != torch.float32:
+            raise ValueError(f"grouped W8A8 experts require FP32 {name}")
+    if tokens.dtype != torch.int8:
+        raise ValueError("grouped W8A8 experts require INT8 tokens")
+    if tokens.ndim != 2 or tokens.shape[1] != 2560:
+        raise ValueError("grouped W8A8 experts require hidden width 2560")
+    banks = dict(weights)
+    banks["gate_up"] = packed_gate_up(weights)
+    if "gate_up_scales" in weights:
+        if weights["gate_up_scales"].dtype != torch.float32:
+            raise ValueError("grouped W8A8 experts require FP32 gate_up scales")
+    else:
+        banks["gate_up_scales"] = torch.cat(
+            (weights["gate_scales"], weights["up_scales"]), dim=1)
+    return gmm_experts(tokens, scales, expert_ids, probabilities, active, banks, host_plan=host_plan)
+
+
+def grouped_host_plan_experts(*args):
+    return grouped_gmm_experts(*args, host_plan=True)
+
+
 def native_experts(*args):
     return routed_experts(*args, matmul=npu_matmul)
 
@@ -328,6 +390,45 @@ def guarded_gdn_decode(mixed_qkv, a, b, A_log, dt_bias, scale, ssm_states, cache
             mixed_qkv, a, b, A_log, dt_bias, scale, ssm_states, cache_indices, num_v_heads, head_v_dim)
 
     return kernel(mixed_qkv, a, b, A_log, dt_bias, scale, ssm_states, cache_indices, nk, num_v_heads, head_v_dim)
+
+
+def aligned_gdn_verify(A_log, dt_bias, q, k, v, a, b, ssm_states, cache_indices,
+                       intermediate_states, intermediate_state_indices, cache_steps,
+                       use_qk_l2norm_in_kernel=True):
+    """Verify a chain without committing any candidate to the live state pool."""
+    batch, heads = cache_indices.shape[0], v.shape[2]
+    shape = (batch, cache_steps, heads)
+
+    def expand(x):
+        x = x.contiguous()
+        if heads != x.shape[1]:
+            x = x.repeat_interleave(heads // x.shape[1], dim=1)
+        if use_qk_l2norm_in_kernel:
+            x = x * torch.rsqrt((x * x).sum(-1, keepdim=True) + 1e-6)
+        return x.float()
+
+    q = q.reshape(batch, cache_steps, *q.shape[2:])
+    k = k.reshape(batch, cache_steps, *k.shape[2:])
+    value = v.float().reshape(*shape, -1)
+    # Single-token decode rounds sigmoid in the input dtype before the FP32 update.
+    a, b = a.reshape(*shape), b.reshape(*shape)
+    rate = -A_log.float().exp()
+    state = ssm_states[cache_indices.long().clamp_min(0)].float().transpose(-1, -2).contiguous()
+    lanes = intermediate_state_indices.long()
+    out = torch.empty_like(value)
+    for step in range(cache_steps):
+        query = expand(q[:, step]) * (q.shape[-1] ** -0.5)
+        column = expand(k[:, step]).unsqueeze(-1)
+        beta = b[:, step].sigmoid().float()
+        decay = rate * torch.nn.functional.softplus(a[:, step].float() + dt_bias)
+        state = state * decay.exp()[..., None, None]
+        delta = (value[:, step] - (state * column).sum(-2)) * beta[..., None]
+        state = state + column * delta.unsqueeze(-2)
+        out[:, step] = (state * query.unsqueeze(-1)).sum(-2)
+        # Decode stores and reloads the pool between tokens. Reproduce its rounding.
+        state = state.to(ssm_states.dtype).float()
+        intermediate_states[lanes, step] = state.transpose(-1, -2).to(intermediate_states.dtype)
+    return out.reshape_as(v).to(v.dtype)
 
 
 def aligned_gdn_decode(mixed_qkv, a, b, A_log, dt_bias, scale, ssm_states, cache_indices, nk, nv, dim):
@@ -387,6 +488,20 @@ def batched_attention_decode(query, output, k_cache, v_cache, req_to_token, req_
     return output
 
 
+def ascend_gdn_norm(x, weight, z, eps, activation="sigmoid", *, op, catalog):
+    """Fuse the FP32 RMS reduction and ordinary scale, then gate before narrowing.
+
+    The vendor fused output projection is TP4-specific. EP workers keep all
+    48 heads, so leave the projection intact and normalize independent rows.
+    """
+    if (activation != "sigmoid" or x.ndim != 2 or x.shape[-1] != 128 or not x.numel()
+            or x.dtype != torch.bfloat16 or z.dtype != x.dtype or z.numel() != x.numel()
+            or weight.shape != (128,) or weight.dtype not in (torch.bfloat16, torch.float32)):
+        return catalog.resolve("reference.gdn_norm")(x, weight, z, eps, activation)
+    norm, _ = op(x.float().contiguous(), weight.float().contiguous(), epsilon=eps)
+    return (norm * z.reshape_as(x).float().sigmoid()).to(x.dtype)
+
+
 def ascend_gemma_rms_norm(x, weight, eps, residual=None, *, op, catalog):
     """Preserve the BF16 residual sum and apply Gemma's FP32 scale."""
     if x.dtype != torch.bfloat16 or x.shape[-1] not in (64, 256, 2560):
@@ -412,12 +527,26 @@ class Unit:
         if mode not in ("auto", "baseline", "p71", "skip_routed", "packed", "grouped", "gmm", "planned"):
             raise ValueError(f"unknown w8a8.p71_mode: {mode}")
         npu = any("npu" in dev.capabilities for dev in ctx.platform.devices())
+        grouped_optin = bool(config.get("w8a8.grouped_experts"))
+        host_plan = bool(config.get("w8a8.grouped_host_plan"))
+        if host_plan and not grouped_optin:
+            raise ValueError("w8a8.grouped_host_plan requires w8a8.grouped_experts=true")
+        if grouped_optin and not npu:
+            raise ValueError("w8a8.grouped_experts requires an NPU worker")
+        if grouped_optin and mode not in ("auto", "baseline"):
+            raise ValueError("w8a8.grouped_experts requires w8a8.p71_mode auto or baseline "
+                             "so ascend.native_experts stays the explicit fallback")
         if npu and config.get("qsa.paired_kv"):
             from .qsa import register_group_attention
             register_group_attention(register)
+        if __package__:
+            from .qsa import register_group_attention_split
+            register_group_attention_split(register)
+        if config.get("qsa.packed_projections") and not (npu and config.get("qsa.w8a8_projections")):
+            raise ValueError("packed QSA projections require qsa.w8a8_projections on an NPU worker")
         if npu and config.get("qsa.w8a8_projections"):
             from .qsa import register_qsa
-            register_qsa(register)
+            register_qsa(register, packed=bool(config.get("qsa.packed_projections")))
         if npu and config.get("attn.batched_sdpa"):
             register(Implementation(Solution("ascend.batched_sdpa", "attn.decode@1",
                                              __name__ + ":batched_attention_decode", requires=["npu"]),
@@ -427,6 +556,16 @@ class Unit:
             register(Implementation(Solution("ascend.gemma_rms", "norm.gemma_rms@1", __name__ + ":ascend_gemma_rms_norm",
                                              requires=["npu"]),
                                     partial(ascend_gemma_rms_norm, catalog=ctx.use("kernels.catalog@1"), op=op)))
+        if npu and config.get("gdn.ascend_norm"):
+            op = import_module("torch_npu").npu_rms_norm
+            register(Implementation(Solution("ascend.gdn_norm", "qwen4exp.gdn_norm@1",
+                                             __name__ + ":ascend_gdn_norm", requires=["npu"],
+                                             shapes={"hidden": [128]}),
+                                    partial(ascend_gdn_norm, catalog=ctx.use("kernels.catalog@1"), op=op)))
+        if npu and config.get("gdn.aligned_verify"):
+            register(Implementation(Solution("ascend.aligned_gdn_verify", "gdn.verify_recurrent@1",
+                                             __name__ + ":aligned_gdn_verify", requires=["npu"]),
+                                    aligned_gdn_verify))
         cloud = config.get("gdn.cloud_v2")
         aligned = config.get("gdn.aligned_decode")
         if cloud and aligned:
@@ -483,9 +622,21 @@ class Unit:
                 if not torch._C._dispatch_has_kernel_for_dispatch_key(
                         "rsinfer_ascend::p71_gate_up", "PrivateUse1"):
                     raise RuntimeError("P71 library lacks a PrivateUse1 kernel")
+            native_registered = False
             if path and mode in ("auto", "p71"):
                 register(Implementation(Solution("ascend.p71_gate_up", name, __name__ + ":p71_experts",
                                                  requires=["npu"]), p71_experts))
             elif mode in ("auto", "baseline"):
                 register(Implementation(Solution("ascend.native_experts", name, __name__ + ":native_experts",
                                                  requires=["npu"]), native_experts))
+                native_registered = True
+            if grouped_optin:
+                # Keep native as the explicit, catalog-visible fallback. Mode auto with a P71
+                # library would otherwise register only ascend.p71_gate_up for this definition.
+                if not native_registered:
+                    register(Implementation(Solution("ascend.native_experts", name, __name__ + ":native_experts",
+                                                     requires=["npu"]), native_experts))
+                solution = "ascend.grouped_host_plan" if host_plan else "ascend.grouped_experts"
+                fn = grouped_host_plan_experts if host_plan else grouped_gmm_experts
+                register(Implementation(Solution(solution, name, __name__ + ":" + fn.__name__,
+                                                 requires=["npu"], shapes={"width": [2560]}), fn))

@@ -65,6 +65,11 @@ class EagerPlan:
             backend.prepare(batch, plan, key)
         for fetcher in self.fetchers:
             fetcher.fetch(input_ids, positions)
+        if len(plan.request_ids):
+            forward = getattr(self.model, "forward_multimodal", None)
+            if forward is None:
+                raise ValueError("this model has no merged multimodal input boundary")
+            return forward(input_ids, positions, last_index, plan)
         return self.model.forward(input_ids, positions, last_index)
 
 
@@ -137,16 +142,28 @@ class Plans:
 
     # ------------------------------------------------------------ speculation (doc/specs/mtp.md)
 
+    def _vision_mtp(self, plan: BatchPlan) -> bool:
+        if not len(plan.request_ids):
+            return False
+        self.replayed = None
+        if self.required:
+            raise StaleGraph("multimodal MTP requires eager execution but graphs are required")
+        return True
+
     def prefill_hidden(self, batch: PersistentBatch, plan: BatchPlan, input_ids: Tensor, positions: Tensor,
                        last_index: Tensor) -> tuple[Tensor, Tensor]:
+        vision = self._vision_mtp(plan)
         for backend in self.eager.backends:
             backend.prepare(batch, plan, PlanKey("prefill", 0))
+        if vision:
+            return self.eager.model.forward_multimodal_hidden(input_ids, positions, last_index, plan)
         return self.eager.model.forward_hidden(input_ids, positions, last_index)
 
     def verify(self, batch: PersistentBatch, view: BatchPlan, input_ids: Tensor,
                positions: Tensor) -> tuple[Tensor, Tensor]:
         self.replayed = None
-        fits = [b for b in self.verify_graphs if b >= len(view.rows)]
+        vision = self._vision_mtp(view)
+        fits = [] if vision else [b for b in self.verify_graphs if b >= len(view.rows)]
         if fits and self.deps is not None and self.deps.valid():
             try:
                 graph = self.verify_graphs[min(fits)]
@@ -161,12 +178,18 @@ class Plans:
         for backend in self.eager.backends:
             backend.prepare(batch, view, PlanKey("decode", 0))
         every = torch.arange(input_ids.shape[0], device=input_ids.device)
+        if vision:
+            return self.eager.model.forward_multimodal_hidden(input_ids, positions, every, view)
         return self.eager.model.forward_hidden(input_ids, positions, every)
 
     def draft(self, batch: PersistentBatch, view: BatchPlan, input_ids: Tensor, positions: Tensor, hidden: Tensor,
               last_index: Tensor) -> tuple[Tensor, Tensor]:
         """The draft model's forward: replayed for a speculative step's decode forwards and its extend
         (a decode view with ``draft_tokens``, after ``verify``), eager for a prefill's extend."""
+        if self._vision_mtp(view):
+            for backend in self.draft_backends:
+                backend.prepare(batch, view, PlanKey(phase_of(view), 0))
+            return self.eager.model.draft_multimodal(input_ids, positions, hidden, last_index, view)
         if view.phase == "decode" and view.draft_tokens:
             graph, self.replayed = self.replayed, None
             if graph is not None and graph.extend is not None:

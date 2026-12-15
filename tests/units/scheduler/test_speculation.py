@@ -17,6 +17,26 @@ D = 4
 SPEC = {"spec.algorithm": "eagle", "spec.num_draft_tokens": D}
 
 
+def test_multimodal_speculative_chunks_preserve_request_identity(capsys: pytest.CaptureFixture[str]) -> None:
+    import re
+    import msgspec
+    from core.contracts.multimodal import VisionImage
+
+    image = VisionImage(14, (1, 4, 4), (16, 2), "bf16", bytes(64))
+    req = msgspec.structs.replace(request(1, [2] * 14 + [99] * 4 + [3] * 9, 12), vision=[image])
+    with bed(config={**SPEC, "spec.multimodal": True, "sched.trace_acceptance": True}) as b:
+        b.client.send([req])
+        b.run_until(b.finished(1))
+        check(b, [req])
+        plans = [p for _, p, _ in b.workers[0].fixture.plans_seen if len(p.rows)]
+        assert sum(p.phase == "prefill" for p in plans) >= 2
+        assert plans[-1].phase == "decode" and all(p.phase != "mixed" for p in plans)
+        assert plans[0].vision[0].images == [image] and not any(p.vision for p in plans[1:])
+        assert all(list(p.request_ids.values()) == [1] and p.draft_tokens == D for p in plans)
+    accepted = re.findall(r"core\.sched\.verify epoch=\d+ rows=1 accepted=(\d+)", capsys.readouterr().err)
+    assert accepted and all(1 <= int(n) <= D for n in accepted)
+
+
 def want(r: NewRequest) -> list[int]:
     assert r.sampling.seed is not None
     return expected([int(x) for x in r.prompt.values()], r.sampling.seed, r.max_tokens, r.stop_token_ids)

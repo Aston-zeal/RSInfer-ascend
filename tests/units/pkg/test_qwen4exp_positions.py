@@ -9,10 +9,9 @@ import torch
 
 def test_two_images_and_decode_transition(monkeypatch):
     root = Path(__file__).resolve().parents[3]
-    monkeypatch.syspath_prepend(
-        str(root / "deploy/packages/qwen4exp/units/models/qwen4exp")
-    )
-    mod = import_module("positions")
+    # The model unit imports the shared mRoPE library as ``models.qwen4exp_positions``.
+    monkeypatch.syspath_prepend(str(root / "deploy/packages/qwen4exp/units"))
+    mod = import_module("models.qwen4exp.positions")
     ids, nxt = mod.prompt_positions(13, [(1, (1, 4, 4)), (7, (1, 2, 6))], 2)
     assert ids.tolist() == [
         [0, 1, 1, 1, 1, 3, 4, 5, 5, 5, 8, 9, 10],

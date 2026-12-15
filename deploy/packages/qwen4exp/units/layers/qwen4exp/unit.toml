@@ -1,0 +1,24 @@
+[unit]
+id = "layers.qwen4exp"
+kind = "logic"
+process = ["worker"]
+entry = "layers.qwen4exp.unit:Unit"
+
+[requires]
+services = ["kernels.catalog@1", "layers.gdn@1", "state.kv.paged@1", "state.qwen4exp.ple@1"]
+
+[provides]
+services = ["layers.qwen4exp@1"]
+
+[reads]
+config = ["model.path", "model.hf_config", "model.dtype", "state.kv.dtype", "state.kv.page_size",
+          "sched.max_batch", "batch.max_rows", "spec.algorithm", "spec.num_draft_tokens"]
+
+[config]
+"qwen4exp.backend" = {type="str", default="auto", binding="startup", doc="Qwen4Exp layer kernel backend."}
+"qwen4exp.prefill_backend" = {type="str", default="", binding="startup", doc="Optional prefill backend override."}
+"qwen4exp.decode_backend" = {type="str", default="", binding="startup", doc="Optional decode backend override."}
+"qwen4exp.qsa_native" = {type="bool", default=false, binding="startup", doc="Opt in to the batched/paged QSA attention arm (no per-token host round trips); the default keeps the per-token reference transaction."}
+"qwen4exp.qsa_batch_kernel" = {type="bool", default=false, binding="startup", doc="With qwen4exp.qsa_native: run decode attention on the split-pool batch kernel (qsa.group_attention_batch_split@1), chunking the batch by the kernel's 32-request cap; prefill keeps the batched arm."}
+"qwen4exp.qsa_metadata_fast" = {type="bool", default=false, binding="startup", doc="Reuse split decode page and compression metadata across layers for up to 32 tokens per step."}
+"qwen4exp.qsa_gate_fused" = {type="bool", default=false, binding="startup", doc="Use the Ascend Triton BF16 QSA sigmoid gate when available."}

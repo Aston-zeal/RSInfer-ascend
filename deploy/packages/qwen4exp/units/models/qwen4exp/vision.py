@@ -26,8 +26,9 @@ class VisionTower(torch.nn.Module):
 
 
 def load_vision_tower(checkpoint, device):
-    from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLVisionConfig
-
+    config_cls = import_module(
+        "transformers.models.qwen3_vl.configuration_qwen3_vl"
+    ).Qwen3VLVisionConfig
     model_cls = import_module(
         "transformers.models.qwen3_vl.modeling_qwen3_vl"
     ).Qwen3VLVisionModel
@@ -39,7 +40,7 @@ def load_vision_tower(checkpoint, device):
     vision = hf["vision_config"]
     if vision.get("deepstack_visual_indexes"):
         raise ValueError("this input path supports merged vision features only")
-    cfg = Qwen3VLVisionConfig(**vision)
+    cfg = config_cls(**vision)
     cfg._attn_implementation = "sdpa"
     encoder = model_cls(cfg).to(dtype=torch.bfloat16)
     (index,) = root.glob("*.safetensors.index.json")

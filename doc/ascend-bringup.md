@@ -166,3 +166,24 @@ python -m torch.distributed.run --standalone --nproc-per-node=2 \
 ```
 
 先为进程配置已分配的 NPU；运行前按 rank 数预留该层权重的 HBM。CPU 单进程可加 `--device cpu` 验证装载和 reference 路径。种子输入和逐步同步适合定位算子差异，服务 TPOT 仍通过流式请求测量。量化偏移若存在，加载器检查其长度及数值；当前仅支持零偏移。
+
+## Feature validation
+
+Use one running engine for **every change confirmed safe to hot-apply**. Use an isolated deployment for any change with known or unresolved hot-reload risk, including changes requiring a restart. Develop independent candidates and run CPU comparisons in parallel. Serialize timing runs on the same NPUs.
+
+1. Inspect the change plan with `control apply --dry-run` using the same `--source` or `--config` as the proposed change. Check the affected ranks, transitive consumers, restart requirements and rollback path. A live setting such as `sched.overlap` is a candidate for reuse when the plan and runtime confirm the scheduler alone changes.
+2. Check the lifetime of weights, host tables, request state, communicators and captured NPU graphs. For example, a Qwen model reload may create an empty PLE table while the resident weights skip loading. A kernel-only change may leave old graph captures active. Isolate these cases until rebinding, graph invalidation and rollback have been verified. Record the specific risk for each isolated run.
+3. For a safe change, finish the current workload, apply with `--wait-empty`, and verify a committed change, expected worker identities and the effective configuration or executed kernels on every affected rank. Verify graph reuse or recapture as appropriate. If evidence is missing, invalidate the measurement and isolate the candidate. Avoid forced interruption of requests.
+4. Compare baseline, candidate and restored baseline on the same inputs. Record switch time, warm-up and graph capture separately from steady-state latency. Save the plan, changes, output checks, memory and performance results per variant. Keep single-request screening separate from formal concurrency and accuracy acceptance.
+
+Example using the deployment CLI on a dedicated test engine with overlap initially disabled. Measure the baseline before the first change and the restored baseline after the last change.
+
+```bash
+python deploy/rsinfer.py control apply --run "$RUN" --config '{"sched.overlap":true}' --dry-run
+# Review the plan before committing.
+python deploy/rsinfer.py control apply --run "$RUN" --config '{"sched.overlap":true}' --wait-empty 60
+# Confirm activation and measure the candidate before restoring the baseline.
+python deploy/rsinfer.py control apply --run "$RUN" --config '{"sched.overlap":false}' --dry-run
+# Review the restore plan.
+python deploy/rsinfer.py control apply --run "$RUN" --config '{"sched.overlap":false}' --wait-empty 60
+```
