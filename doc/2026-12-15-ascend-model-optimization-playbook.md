@@ -87,6 +87,25 @@ DP79→DP87 是两套**完整组合**之差，不能将约 0.195 ms 的改善归
 - 不在公开记录里存放密码、token 或完整请求正文。凭据从本地既有凭据管理流程取得，报告保留必要的环境标识即可。
 - 改了代码要独立提交。仓库全量测试在非目标操作系统或缺少 xdist、Ascend 包时可能无法完整运行。准确记下已跑、未跑和因何失败的检查，禁止把 pytest/pyright 的环境错误说成性能失败，也不要把它们说成通过。
 
+### 算子候选的服务内热切换
+
+**可以热切换算子选择，但应切换已加载实现的 selector。** 仓库已有 P71 模式作为参考。在 worker 启动时同时加载 native baseline 和候选 `.so`，在同一不可变库中注册实现，再通过 live config 在服务运行期间选择 baseline 或 P71。切回 baseline 可用于 A/B/A 同进程对照。具体例子见 [Ascend bring-up 文档中的 P71 live cycle](ascend-bringup.md#常驻-eager-worker-上切换-p71)。
+
+建议的实现形态如下。
+
+1. 给算子定义稳定的输入/输出 ABI 和可观测的实现 ID，例如 `baseline`、`candidate`。两条路径启动时都完成加载、设备注册和 shape 检查。
+2. 在请求或 decode-step 边界读取受控的 live 配置，选定实现。不要在 kernel 执行中途改函数指针，也不要让不同 rank 各自独立决定分支。EP/TP collective 的所有参与 rank 必须以相同配置和调用次序切换。
+3. 应用 `control check`、`control apply --dry-run`，检查变更只涉及预期进程和配置键。只有被声明为 live 的配置才可能不排空地切换；其他配置会走更新屏障或被拒绝。apply 后读取 worker introspection/solution marker，确认实际执行的是目标实现，之后立即用相同方式恢复 baseline。
+4. 用同一 worker、同一份常驻权重顺序测 baseline → candidate → baseline。逐步比对输出、接受长度、状态池和 solution ID。恢复后结果应回到首次 baseline。测量切换停顿、拒绝请求和显存占用，并且只在当前需要的 NPU 空闲时做性能轮次。
+
+有三个重要边界。
+
+- **图捕获会固化调用路径。** `core.kernels` 的 catalog 对 `(definition, shape)` 缓存选中的函数，`capture=True` 还会过滤不可捕获的 solution。selector 若只在图录制时读取配置，后续 apply 不会自动改变已捕获图里的 kernel。要么在 graph 外按模式 dispatch，要么为每种模式分别录图并将 mode 纳入 graph cache key，再验证切换时确实回放新图。若不能证明缓存失效和重录正确，就独立部署。
+- **原生二进制不是 live config。** 已加载的 `.so` 在进程中保持映射。切换 mode 可以选择两个已加载实现，但替换 `.so` 文件内容不会更新已有映射。新二进制应使用新文件名、各 worker 统一部署后重启对应进程，再验证注册和回滚。
+- **有状态算子风险较高。** QSA KV/indexer 写入、GDN conv/temporal 状态、MTP accept 和 EP/TP collective 可能修改缓存或跨 rank 协议。即使函数 ABI 相同，也要验证 staged/live state、部分接受、回滚、slot 复用和并发请求。未有完整状态等价检查前使用隔离部署，不能把 P71 的无状态选择器经验套用到这些路径。
+
+如果候选源码本身需要热改，RSInfer 会依赖单元清单和 import/dependency 图规划重载。先看 dry-run。重载算子 catalog 会使其缓存失效并重注册，但依赖它的模型层或 graph 也可能重载或重新录图。框架本体修改、拓扑/平台变化或控制面 native extension 可能要求重启。以实际计划和 worker 证据为准，不根据“只是改了一个 kernel 文件”推断无重载。
+
 ## 交给下一位优化者的第一批任务
 
 1. 先确认当前 checkout、最新 DP87 源码和设备环境，再重放 3 轮基线。不要重新从旧 GT05 或 DUAL14 开始构造性能结论。
