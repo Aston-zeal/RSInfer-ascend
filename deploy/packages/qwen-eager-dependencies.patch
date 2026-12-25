@@ -89,3 +89,21 @@ index 3d67b6f..6937e42 100644
  
  [provides]
  services = ["state.kv.paged@1"]
+diff --git a/packages/states/gdn-slots/units/state/gdn_slots/unit.py b/packages/states/gdn-slots/units/state/gdn_slots/unit.py
+--- a/packages/states/gdn-slots/units/state/gdn_slots/unit.py
++++ b/packages/states/gdn-slots/units/state/gdn_slots/unit.py
+@@ -166,6 +166,12 @@ class MambaPool:
+         conv.index_fill_(1, idx64, 0)
+         if temporal.numel() > 0:
+-            temporal.index_fill_(1, idx64, 0)
++            if temporal.device.type == "npu":
++                # Whole-pool index_fill_ can leave tail layers dirty on Ascend (48 x 92 slots).
++                for item in items:
++                    for layer in temporal:
++                        layer[int(item) + 1].zero_()
++            else:
++                temporal.index_fill_(1, idx64, 0)
+-
++
+     def invalidate(self) -> None:
+         """Nothing to do here: a slot is cleared or restored before a request reads it."""
