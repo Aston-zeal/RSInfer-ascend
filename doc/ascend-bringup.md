@@ -81,12 +81,18 @@ PYTHONPATH=engine python doc/evaluations/qwen_w8a8_ab.py "$FIXTURE" result.json 
 
 ### 从安装工作区验证混合注意力整模
 
-以下命令从上述同一固定版本的干净包仓库起步。两个补丁分别适配 Qwen 路由层和 eager 依赖包。生成的单 rank 工作区包含参考算子、W8A8、公共层、KV/GDN 状态和调度策略。
+以下命令从上述同一固定版本的干净包仓库起步。两个补丁分别适配 Qwen 路由层和 eager 依赖包。后者也修复了 Ascend 上大容量 GDN 状态池复用时部分层未清零的问题。生成的单 rank 工作区包含参考算子、W8A8、公共层、KV/GDN 状态和调度策略。
 
 ```sh
 git -C "$PKGS" apply "$PWD/deploy/packages/kernels-w8a8/p71/qwen38-w8a8.patch" "$PWD/deploy/packages/qwen-eager-dependencies.patch"
 python deploy/rsinfer.py pkg install qwen38 ./deploy/packages/kernels-w8a8 --registry "$PKGS/packages" --device npu --offline --no-recommends --mode copy -w ./ws-qwen
 OMP_NUM_THREADS=1 python doc/evaluations/qwen_eager_acceptance.py ./ws-qwen ./cpu-result --http-port 18880
+```
+
+在 Ascend 950 上，torch_npu 2.13.0 对形状为 `[48, 92, 48, 128, 128]` 的 FP32 状态池执行 `index_fill_` 时，实测物理槽 91 的第 44–47 层（从 0 开始）仍有残留。补丁在 NPU 上逐层清零目标槽。以下回归测试直接调用安装后的 `MambaPool.clear`，检查单槽、多槽及未选中的槽。需预留约 13 GiB 设备内存及运行时开销。
+
+```sh
+PYTHONPATH=./ws-qwen/engine:./engine python -m pytest -q doc/evaluations/test_gdn_clear_npu.py
 ```
 
 Linux 上 `--http-port` 会启动实际的本机 HTTP 服务并在验收后停止。Windows 可省略该参数运行整模 worker 验收。脚本生成四层小权重，覆盖三层 GDN、一层 paged attention 和每层两个路由专家及一个不同宽度的门控 W8A8 共享专家。它以 HF 的 CPU 模型和独立逐专家计算为参考，对照整段及分块 prefill 之后连续 decode 的 logits、token 及使用中的缓存。结果写入新目录的 result.json。在已配置的 NPU 环境，对同一命令添加 `--device npu` 并给一个新的结果目录，验收原生 NPU 专家路径；P71 专项验收仍使用上节的 2560/640 形状。
